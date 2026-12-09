@@ -144,7 +144,7 @@ _profile_ indicates the manager configuration profile (see below) that
 defines session verification options.  _valid_ specifies an Nginx address to
 redirect to if the session is determined to be valid (typically a private
 @ named location).  If specified, _invalid_ indicates an Nginx address to
-redirect to if the session is invalid, if unspecified, a 500 unauthorized
+redirect to if the session is invalid, if unspecified, a 401 unauthorized
 error will be returned to the client.
 
 > Syntax: **session_verify** _address_ _profile_ _valid_ [_invalid_];  

@@ -1,7 +1,7 @@
 /**
  * Definition for messaging protocol of the nginx session management module.
  * 
- * Copyright (C) 2018-2020 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -14,12 +14,13 @@
  * byte (in send order) is either the outbound command or the manager response
  * code.  The remaining three bytes form the length in network (big-endian)
  * order, where the highest order byte is always zero and replaced with the
- * command/response code.  Does limit the packet size to 16,581,375 bytes,
+ * command/response code.  Does limit the packet size to 16,777,215 bytes,
  * which most likely won't be a problem...
  *
  * The contents are almost entirely made of strings, which are encoded as a
- * two byte length (network order) followed by the character data, without
- * terminator, unless specified otherwise (content).
+ * two byte length (network order) followed by the character data and a null
+ * terminator (not included in the length), unless specified otherwise
+ * (content).  Both sides verify the presence of the terminator.
  *
  * Content for each command/response follows...
  */
@@ -117,7 +118,8 @@ typedef enum NGXMGR_Response {
      * Common response type for manager streamed content (verbatim).  Returns
      * an HTTP 200 (ok) response code with the provided content.  Response
      * content:
-     *     - content type (standard string)
+     *     - content type (two byte length and character data, no null
+     *       terminator)
      *     - associated page content, no length as the entire remainder
      *       of the message is the content
      */
