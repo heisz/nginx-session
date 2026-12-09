@@ -114,7 +114,7 @@ By convention, the variable $ngxssn_sid is always defined and contains the
 session identifier created by the manager for the session.  Additional
 variables may be defined according to the manager setup for integration with
 other platforms (for example, a common configuration would be to return a user
-identifier that can be by an upstream system).  The variables survive the
+identifier that can be used by an upstream system).  The variables survive the
 internal redirect to the `valid` target. They can be used anywhere Nginx
 accepts variables, such as `proxy_set_header`, `fastcgi_param`, `add_header`
 or `log_format`. An unknown name, or a request with no session reply, gives
