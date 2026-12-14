@@ -5,7 +5,8 @@ in Nginx through an external manager.  It does not locally manage session state
 (yet), all requests are routed through the manager.  For each marked request
 it:
 
-1. finds a candidate session identifier in the request (cookie, query parameter,   OAuth token or form field),
+1. finds a candidate session identifier in the request (cookie, query parameter,
+   OAuth token or form field),
 2. sends it to the manager over a small binary protocol on an Nginx *upstream*
    connection, and
 3. translates the manager's reply into an Nginx action: an internal redirect,
@@ -229,8 +230,9 @@ URI, makes the module return `414 Request-URI Too Large`.
   or SSO endpoint, `CONTENT_RESPONSE` (a login page) or `ERROR_RESPONSE`.
 - **ACTION**: always handed to the profile's action handler with the action
   name, the session ID and any POST data. It typically returns
-  `SESSION_ESTABLISH` after a login, `EXTERNAL_REDIRECT`, `CONTENT_RESPONSE`
-  or `ERROR_RESPONSE`.
+  `SESSION_ESTABLISH` after a login, `EXTERNAL_REDIRECT`, `CONTENT_RESPONSE`,
+  `STATUS_CONTENT_RESPONSE` (API/JSON results such as OAuth token responses
+  and errors) or `ERROR_RESPONSE`.
 
 ### Responses (manager → module)
 
@@ -241,9 +243,10 @@ URI, makes the module return `414 Request-URI Too Large`.
 | `0x02` | `NGXMGR_SESSION_CONTINUE`  | string pairs: `sid`,*id*, name,value, ... | Internal redirect to `valid` target, set `$ngxssn_*` |
 | `0x03` | `NGXMGR_SESSION_ESTABLISH` | string *url*, then pairs as for CONTINUE  | `302` to *url*, `Set-Cookie`, set `$ngxssn_*` |
 | `0x04` | `NGXMGR_EXTERNAL_REDIRECT` | raw URL (no length, no NUL)               | `302` with `Location: <url>` |
-| `0x05` | `NGXMGR_CONTENT_RESPONSE`  | uint16 type len + content-type (**no NUL**), then raw body | `200`, given `Content-Type`, body streamed |
+| `0x05` | `NGXMGR_CONTENT_RESPONSE`  | uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `200`, given `Content-Type`, body streamed |
 | `0x06` | `NGXMGR_ERROR_RESPONSE`    | uint16 HTTP status, then raw HTML body    | `<status>`, `text/html`, body streamed |
-| `0x07` | `NGXMGR_ERROR_UKNOWN`      | (internal parse-error marker)             | `502` (invalid upstream header) |
+| `0x07` | `NGXMGR_STATUS_CONTENT_RESPONSE` | uint16 HTTP status, uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `<status>`, given `Content-Type`, `Cache-Control: no-store`, body streamed |
+| `0x08` | `NGXMGR_ERROR_UNKNOWN`     | (internal parse-error marker)             | `502` (invalid upstream header) |
 
 Details:
 

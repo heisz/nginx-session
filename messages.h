@@ -118,8 +118,8 @@ typedef enum NGXMGR_Response {
      * Common response type for manager streamed content (verbatim).  Returns
      * an HTTP 200 (ok) response code with the provided content.  Response
      * content:
-     *     - content type (two byte length and character data, no null
-     *       terminator)
+     *     - content type (two byte length and character data, null
+     *       terminated, terminator not included in the length)
      *     - associated page content, no length as the entire remainder
      *       of the message is the content
      */
@@ -135,9 +135,21 @@ typedef enum NGXMGR_Response {
     NGXMGR_ERROR_RESPONSE = 0x06,
 
     /*
-     * Internal value for parse error handling.
+     * Response for any request, issue content with an explicit HTTP status
+     * code and content type (for API style responses such as OAuth token
+     * results and errors), always marked as non-cacheable.  Response content:
+     *     - HTTP response code, uint16 in network byte order
+     *     - content type (two byte length and character data, null
+     *       terminated, terminator not included in the length)
+     *     - associated content, no length as the entire remainder of the
+     *       message is the content
      */
-    NGXMGR_ERROR_UKNOWN = 0x07
+    NGXMGR_STATUS_CONTENT_RESPONSE = 0x07,
+
+    /*
+     * Internal value for parse error handling (never sent).
+     */
+    NGXMGR_ERROR_UNKNOWN = 0x08
 } NGXMGR_Response;
 
 #endif

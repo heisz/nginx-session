@@ -117,7 +117,7 @@ static ngx_int_t ngx_http_session_reinit_request(ngx_http_request_t *req) {
 static char *ngx_https_session_rcstr[] = {
     "response_pending", "session_invalid", "session_continue",
     "session_establish", "external_redirect", "content_response",
-    "error_response", "unknown"
+    "error_response", "status_content", "unknown"
 };
 
 /* Validator for incoming string sequences (URL and variables) */
@@ -229,7 +229,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
     code = *(upstr->buffer.pos);
     upstr->length = resp_len + 4;
 
-    if (code >= NGXMGR_ERROR_UKNOWN) code = NGXMGR_ERROR_UKNOWN;
+    if (code >= NGXMGR_ERROR_UNKNOWN) code = NGXMGR_ERROR_UNKNOWN;
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
                    "*** session manager: manager response %s: %d bytes",
                    ngx_https_session_rcstr[code], (int) resp_len);
@@ -421,7 +421,15 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
     if (code == NGXMGR_CONTENT_RESPONSE) {
         if (buff_len < 6) return NGX_AGAIN;
         type_len = ntohs(*((uint16_t *) (upstr->buffer.pos + 4)));
-        if (buff_len < (uint32_t) (type_len + 6)) return NGX_AGAIN;
+        if (buff_len < (uint32_t) (type_len + 7)) return NGX_AGAIN;
+
+        /* Content type is null terminated (terminator not in the length) */
+        if ((resp_len < (uint32_t) (type_len + 3)) ||
+                (*(upstr->buffer.pos + 6 + type_len) != '\0')) {
+            ngx_log_error(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                          "*** session manager: unterminated content type");
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
 
         /* Outbound content type comes from response */
         req->headers_out.content_type.len = type_len;
@@ -432,9 +440,9 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         req->headers_out.content_type_lowcase = NULL;
 
         /* Remainder is streamed from incoming response */
-        upstr->headers_in.content_length_n = resp_len - 2 - type_len;
+        upstr->headers_in.content_length_n = resp_len - 3 - type_len;
         upstr->headers_in.status_n = upstr->state->status = NGX_HTTP_OK;
-        upstr->buffer.pos += 6 + type_len;
+        upstr->buffer.pos += 7 + type_len;
         upstr->keepalive = 1;
 
         return NGX_OK;
@@ -453,6 +461,44 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         upstr->headers_in.status_n = upstr->state->status =
                                ntohs(*((uint16_t *) (upstr->buffer.pos + 4)));
         upstr->buffer.pos += 6;
+        upstr->keepalive = 1;
+
+        return NGX_OK;
+    }
+
+    if (code == NGXMGR_STATUS_CONTENT_RESPONSE) {
+        if (buff_len < 8) return NGX_AGAIN;
+        type_len = ntohs(*((uint16_t *) (upstr->buffer.pos + 6)));
+        if (buff_len < (uint32_t) (type_len + 9)) return NGX_AGAIN;
+
+        /* Content type is null terminated (terminator not in the length) */
+        if ((resp_len < (uint32_t) (type_len + 5)) ||
+                (*(upstr->buffer.pos + 8 + type_len) != '\0')) {
+            ngx_log_error(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                          "*** session manager: unterminated content type");
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
+
+        /* Outbound content type comes from response */
+        req->headers_out.content_type.len = type_len;
+        req->headers_out.content_type.data = ngx_palloc(req->pool, type_len);
+        if (req->headers_out.content_type.data == NULL) return NGX_ERROR;
+        ngx_memcpy(req->headers_out.content_type.data,
+                   upstr->buffer.pos + 8, type_len);
+        req->headers_out.content_type_lowcase = NULL;
+
+        /* API results (tokens) must never be cached */
+        sess_hdr = ngx_list_push(&(req->headers_out.headers));
+        if (sess_hdr == NULL) return NGX_ERROR;
+        sess_hdr->hash = 1;
+        ngx_str_set(&(sess_hdr->key), "Cache-Control");
+        ngx_str_set(&(sess_hdr->value), "no-store");
+
+        /* Remainder is streamed from incoming response */
+        upstr->headers_in.content_length_n = resp_len - 5 - type_len;
+        upstr->headers_in.status_n = upstr->state->status =
+                               ntohs(*((uint16_t *) (upstr->buffer.pos + 4)));
+        upstr->buffer.pos += 9 + type_len;
         upstr->keepalive = 1;
 
         return NGX_OK;
