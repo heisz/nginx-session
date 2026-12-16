@@ -1,7 +1,7 @@
 #
 # Autoconf macro definitions for the session manager server.
 #
-# Copyright (C) 2018-2024 J.M. Heisz.  All Rights Reserved.
+# Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
 # See the LICENSE file accompanying the distribution your rights to use
 # this software.
 #
@@ -76,10 +76,21 @@ esac
 AC_ARG_WITH(openssl,
 [  --with-openssl           Indicate root of local/static OpenSSL build directory ],
 [
-    OPENSSL_INCLUDE="-I${withval}/include"
+    if test ! -d "${withval}"; then
+        AC_MSG_ERROR([--with-openssl requires an OpenSSL build directory])
+    fi
+    if test ! -f "${withval}/libcrypto.a"; then
+        AC_MSG_ERROR([Unable to locate ${withval}/libcrypto.a])
+    fi
+    if test ! -f "${withval}/include/openssl/crypto.h"; then
+        AC_MSG_ERROR([Unable to locate ${withval}/include/openssl/crypto.h])
+    fi
+    OPENSSL_ROOT=`cd ${withval} && pwd`
+    OPENSSL_INCLUDE="-I${OPENSSL_ROOT}/include"
     AC_SUBST(OPENSSL_INCLUDE)
-    OPENSSL_LIB="${withval}/libcrypto.a"
+    OPENSSL_LIB="${OPENSSL_ROOT}/libcrypto.a"
     AC_SUBST(OPENSSL_LIB)
+    AC_MSG_NOTICE([Statically linking OpenSSL from ${OPENSSL_ROOT}])
 ],
 [
     OPENSSL_LIB="-lcrypto"
@@ -90,10 +101,21 @@ AC_ARG_WITH(openssl,
 AC_ARG_WITH(zlib,
 [  --with-zlib           Indicate root of local/static zlib build directory ],
 [
-    ZLIB_INCLUDE="-I${withval}"
+    if test ! -d "${withval}"; then
+        AC_MSG_ERROR([--with-zlib requires a zlib build directory])
+    fi
+    if test ! -f "${withval}/libz.a"; then
+        AC_MSG_ERROR([Unable to locate ${withval}/libz.a])
+    fi
+    if test ! -f "${withval}/zlib.h"; then
+        AC_MSG_ERROR([Unable to locate ${withval}/zlib.h])
+    fi
+    ZLIB_ROOT=`cd ${withval} && pwd`
+    ZLIB_INCLUDE="-I${ZLIB_ROOT}"
     AC_SUBST(ZLIB_INCLUDE)
-    ZLIB_LIB="${withval}/libz.a"
+    ZLIB_LIB="${ZLIB_ROOT}/libz.a"
     AC_SUBST(ZLIB_LIB)
+    AC_MSG_NOTICE([Statically linking zlib from ${ZLIB_ROOT}])
 ],
 [
     ZLIB_LIB="-lz"
@@ -116,22 +138,68 @@ if test -n "${MYSQL_CONFIG}"; then
 fi
 AM_CONDITIONAL([INCLUDE_MYSQL_DRV], [ test -n "${MYSQL_CONFIG}" ])
 
-# Determine if PostgreSQL is available and provide associated definitions
-AC_CHECK_PROGS(PGSQL_CONFIG, pg_config)
-if test -n "${PGSQL_CONFIG}"; then
-    AC_MSG_NOTICE([Found PostgreSQL client support, linking])
+# Link to static PostgreSQL client install or discover one
+AC_ARG_WITH(pgsql,
+[  --with-pgsql          Indicate root of local/static PostgreSQL directory ],
+[
+    if test ! -d "${withval}"; then
+        AC_MSG_ERROR([--with-pgsql requires an PostgreSQL directory])
+    fi
+    PGSQL_ROOT=`cd ${withval} && pwd`
+    PGSQL_LIB_DIR="${PGSQL_ROOT}/lib"
+    PGSQL_INCLUDE="-I${PGSQL_ROOT}/include"
+    if test ! -f "${PGSQL_LIB_DIR}/libpq.a"; then
+        AC_MSG_ERROR([Unable to locate ${PGSQL_LIB_DIR}/libpq.a])
+    fi
+    if test ! -f "${PGSQL_ROOT}/include/libpq-fe.h"; then
+        AC_MSG_ERROR([Unable to locate ${PGSQL_ROOT}/include/libpq-fe.h])
+    fi
+    PGSQL_LIB="${PGSQL_LIB_DIR}/libpq.a"
+    # Static libpq depends on the common/port support libraries
+    for pglib in libpgcommon_shlib.a libpgport_shlib.a; do
+        if test -f "${PGSQL_LIB_DIR}/${pglib}"; then
+            PGSQL_LIB="${PGSQL_LIB} ${PGSQL_LIB_DIR}/${pglib}"
+        fi
+    done
+    # SSL-enabled libpq pulls in libssl, which must precede libcrypto
+    AC_MSG_CHECKING([whether static libpq requires libssl])
+    if grep -a -q "SSL_CTX_new" "${PGSQL_LIB_DIR}/libpq.a"; then
+        AC_MSG_RESULT([yes])
+        if test -n "${OPENSSL_ROOT}"; then
+            if test ! -f "${OPENSSL_ROOT}/libssl.a"; then
+                AC_MSG_ERROR([Unable to locate ${OPENSSL_ROOT}/libssl.a])
+            fi
+            OPENSSL_LIB="${OPENSSL_ROOT}/libssl.a ${OPENSSL_LIB}"
+        else
+            OPENSSL_LIB="-lssl ${OPENSSL_LIB}"
+        fi
+    else
+        AC_MSG_RESULT([no])
+    fi
+    AC_MSG_NOTICE([Statically linking PostgreSQL client from ${PGSQL_ROOT}])
+],
+[
+    AC_CHECK_PROGS(PGSQL_CONFIG, pg_config)
+    if test -n "${PGSQL_CONFIG}"; then
+        PGSQL_INCLUDE_DIR=`${PGSQL_CONFIG} --includedir`
+        PGSQL_INCLUDE="-I${PGSQL_INCLUDE_DIR}"
+        PGSQL_LIB_DIR=`${PGSQL_CONFIG} --libdir`
+        PGSQL_LIB="-Wl,-rpath=${PGSQL_LIB_DIR} -L${PGSQL_LIB_DIR} -lpq"
+        AC_MSG_NOTICE([Dynamically linking PostgreSQL from ${PGSQL_LIB_DIR}])
+    fi
+])
+if test -n "${PGSQL_ROOT}" || test -n "${PGSQL_CONFIG}"; then
     AC_DEFINE([HAVE_PGSQL_DB], [1],
               [Define to 1 if you have build support for PostgreSQL client])
     PGSQL_SRCDIR="pgsql"
-    PGSQL_INCLUDE_DIR=`${PGSQL_CONFIG} --includedir`
-    PGSQL_INCLUDE="-I${PGSQL_INCLUDE_DIR}"
-    PGSQL_LIB_DIR=`${PGSQL_CONFIG} --libdir`
-    PGSQL_LIB="-Wl,-rpath=${PGSQL_LIB_DIR} -L${PGSQL_LIB_DIR} -lpq"
     AC_SUBST(PGSQL_SRCDIR)
     AC_SUBST(PGSQL_INCLUDE)
     AC_SUBST(PGSQL_LIB)
+else
+    AC_MSG_NOTICE([PostgreSQL client support not found, disabled])
 fi
-AM_CONDITIONAL([INCLUDE_PGSQL_DRV], [ test -n "${PGSQL_CONFIG}" ])
+AM_CONDITIONAL([INCLUDE_PGSQL_DRV],
+               [ test -n "${PGSQL_ROOT}" || test -n "${PGSQL_CONFIG}" ])
 
 ####### Part E - System-Specific Headers/Libraries/Options #######
 
