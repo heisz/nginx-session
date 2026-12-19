@@ -919,7 +919,8 @@ static void samlLoginFinish(SAMLLoginInfo *info) {
             (WXDBStatement_BindString(stmt, 0, uid) != WXDRC_OK) ||
             ((rs = WXDBStatement_ExecuteQuery(stmt)) == NULL)) {
        WXLog_Error("Unexpected error validating user information: %s",
-                    WXDB_GetLastErrorMessage(dbconn));
+                    WXDB_GetLastErrorMessage(
+                            (stmt != NULL) ?  (void *) stmt : (void *) dbconn));
        goto verifyfail;
     }
 
