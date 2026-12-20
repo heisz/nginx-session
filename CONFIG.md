@@ -187,3 +187,30 @@ is automatically created by the module on the establishment of a new session.
 This directive controls the various security options for the definition of the
 cookie.  The flag settings are case insensitive, can be specified in any
 order and *do not mix* with flags from higher contexts (to allow overrides).
+
+> Syntax: **session_localcache** _time_;  
+> Default: 0  
+> Context: main, http, server, location, if  
+
+If non-zero, a session that the manager has validated (for the
+**session_redirect** and **session_verify** directives) is cached inside Nginx
+for the given _time_, along with its session attributes/variables.  Subsequent
+requests with the same session identifier, profile and client address are then
+redirected to the _valid_ target directly, without contacting the manager.
+Once the _time_ has elapsed, the next request is validated by the manager
+again.  If zero (default), every request is validated with the manager.
+
+The cache is only intended to absorb bursts of activity, such as a web browser
+retrieving a collection of protected resources for a single page within a
+narrow window, and the _time_ should be kept *very* short - while the cache is
+valid, the manager doesn't update idle time nor will the termination of the
+session be noticed.
+
+> Syntax: **session_localcache_zone** _size_;  
+> Default: 1m  
+> Context: http  
+
+Defines the _size_ of the shared memory zone (common to all worker processes)
+used for the **session_localcache** entries.  The zone is only allocated if
+caching is enabled somewhere in the configuration.  It is a FIFO queue, oldest
+cache entries will be discarded in light of a new cache entry if full.

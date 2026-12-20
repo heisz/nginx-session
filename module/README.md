@@ -68,6 +68,15 @@ binds that location to a manager upstream. The handler builds the outbound
 message and starts the upstream through `ngx_http_read_client_request_body`,
 so the request body is fully read before anything is sent to the manager.
 
+If `session_localcache` is enabled for a `session_redirect` or
+`session_verify` location, a `CONTINUE` response is also recorded in a shared
+memory zone (keyed by session id, matched against profile and client address,
+holding the attribute set). A later request that hits an unexpired entry skips
+steps 2-4 entirely: the attributes are attached and the content handler issues
+the same internal redirect to *valid* that X-Accel-Redirect would have done. A
+`session_action` for a session id removes any cached entry before the action
+is sent to the manager. Only `CONTINUE` is ever cached.
+
 ### Session Identifier Discovery
 
 The handler checks the following sources in order. It stops at the first one
@@ -296,6 +305,13 @@ name (or give `host:port` directly).
 | `session_form_parameter` [*name*]          | Form-body lookup (see above, registers a global rewrite handler) |
 
 All of these are inherited from the enclosing context.
+
+### Local Session Cache
+
+| Directive                         | Context                     | Default | Notes |
+|-----------------------------------|-----------------------------|---------|-------|
+| `session_localcache` *time*       | http / server / location / if | 0 (off) | Cache valid sessions for *time*; keep short (burst handling only, does not refresh the manager idle timer) |
+| `session_localcache_zone` *size*  | http                        | 1m      | Shared memory zone for the cache, oldest eviction when full |
 
 ### Session Operations (location / if; one per location)
 

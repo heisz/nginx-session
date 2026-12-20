@@ -154,8 +154,8 @@ static void ngx_http_session_attribute_cleaner(void *data) {
     /* Nothing to do, allocated from request pool, I'm just the marker */
 }
 
-static ngx_int_t ngx_http_session_push_attributes(ngx_http_request_t *req,
-                                                  ngx_str_t *attrs) {
+ngx_int_t ngx_http_session_push_attributes(ngx_http_request_t *req,
+                                           ngx_str_t *attrs) {
     ngx_http_cleanup_t *rec = req->cleanup;
 
     /* Create a bundled string value for the attribute list */
@@ -309,6 +309,12 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         attributes.len = resp_len;
         if (ngx_http_session_push_attributes(req, &attributes) != NGX_OK) {
             return NGX_ERROR;
+        }
+
+        /* Push the response/attribute contents into local cache if enabled */
+        if ((ctx->slcf->localcache > 0) && (ctx->session_id.len != 0)) {
+            ngx_http_session_cache_store(req, ctx->slcf, &(ctx->session_id),
+                                         &attributes);
         }
 
         /* Complete the upstream, discard the remainder */

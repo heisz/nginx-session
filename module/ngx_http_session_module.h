@@ -1,7 +1,7 @@
 /*
  * Definitions of the NGINX elements for the session management module.
  *
- * Copyright (C) 2018-2020 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -46,7 +46,21 @@ typedef struct {
 
     /* Other session management options */
     ngx_str_t cookie_flags;
+
+    /* Lifespan (seconds) of locally cached valid sessions, zero to disable */
+    time_t localcache;
 } ngx_http_session_loc_conf_t;
+
+/* Main configuration, for form handling and local session cache options */
+typedef struct {
+    /* Internal option to globally enable rewrite handler for form input */
+    ngx_uint_t form_param_needed;
+
+    /* Local session cache is created only if a location enables it */
+    ngx_uint_t localcache_needed;
+    size_t localcache_size;
+    ngx_shm_zone_t *localcache_zone;
+} ngx_http_session_main_conf_t;
 
 /* Associated context information for the upstream manager request handling */
 typedef struct {
@@ -59,6 +73,9 @@ typedef struct {
     /* The outbound manager request content */
     uint8_t *request_content;
     uint32_t request_length;
+
+    /* The extracted session identifier, for local caching of the response */
+    ngx_str_t session_id;
 } ngx_http_session_request_ctx_t;
 
 /* Exposed method to create the upstream request instance */
@@ -68,5 +85,22 @@ ngx_int_t ngx_http_session_create_upstream(ngx_http_session_loc_conf_t *smcf,
 
 /* Likewise, access method for any session attributes defined for the request */
 ngx_str_t *ngx_http_get_session_attributes(ngx_http_request_t *req);
+
+/* And the corresponding method to attach the session attributes to request */
+ngx_int_t ngx_http_session_push_attributes(ngx_http_request_t *req,
+                                           ngx_str_t *attrs);
+
+/* Methods for the shared memory local cache of validated sessions */
+ngx_int_t ngx_http_session_cache_init_zone(ngx_conf_t *cf,
+                                           ngx_http_session_main_conf_t *smcf);
+ngx_int_t ngx_http_session_cache_validate(ngx_http_request_t *req,
+                                          ngx_http_session_loc_conf_t *slcf,
+                                          ngx_str_t *session_id,
+                                          ngx_str_t *attrs);
+void ngx_http_session_cache_store(ngx_http_request_t *req,
+                                  ngx_http_session_loc_conf_t *slcf,
+                                  ngx_str_t *session_id, ngx_str_t *attrs);
+void ngx_http_session_cache_purge(ngx_http_request_t *req,
+                                  ngx_str_t *session_id);
 
 #endif

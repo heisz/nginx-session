@@ -18,6 +18,8 @@ static char *ngx_http_session_form_parameter(ngx_conf_t *cf, ngx_command_t *cmd,
                                              void *conf);
 static char *ngx_http_session_cookie_flags(ngx_conf_t *cf, ngx_command_t *cmd,
                                            void *conf);
+static char *ngx_http_session_localcache(ngx_conf_t *cf, ngx_command_t *cmd,
+                                         void *conf);
 
 static char *ngx_http_session_redirect(ngx_conf_t *cf, ngx_command_t *cmd,
                                        void *conf);
@@ -148,6 +150,21 @@ static ngx_command_t ngx_http_session_commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET,
       0, NULL},
 
+    /* Setup/enabling of local session caching and associated shmem zone */
+    { ngx_string("session_localcache"),
+      NGX_HTTP_GLOBAL_CONF | NGX_HTTP_LIF_CONF | NGX_CONF_TAKE1,
+      ngx_http_session_localcache,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_session_loc_conf_t, localcache),
+      NULL},
+
+    { ngx_string("session_localcache_zone"),
+      NGX_HTTP_MAIN_CONF | NGX_CONF_TAKE1,
+      ngx_conf_set_size_slot,
+      NGX_HTTP_MAIN_CONF_OFFSET,
+      offsetof(ngx_http_session_main_conf_t, localcache_size),
+      NULL},
+
     /* Status command for debugging interface */
     { ngx_string("session_status"),
       NGX_HTTP_LOC_CONF | NGX_HTTP_LIF_CONF | NGX_CONF_TAKE1,
@@ -214,6 +231,7 @@ static void *ngx_http_session_create_loc_conf(ngx_conf_t *cf) {
     // conf->form_param_name = { 0, NULL };
     conf->form_param_enabled = NGX_CONF_UNSET;
     // conf->session_cookie_flags = { 0, NULL };
+    conf->localcache = NGX_CONF_UNSET;
 
     return conf;
 }
@@ -303,6 +321,7 @@ static char *ngx_http_session_merge_loc_conf(ngx_conf_t *cf,
     ngx_conf_merge_value(conf->form_param_enabled, prev->form_param_enabled,
                          NGX_CONF_UNSET);
     ngx_sess_conf_merge_str(conf->cookie_flags, prev->cookie_flags);
+    ngx_conf_merge_sec_value(conf->localcache, prev->localcache, 0);
 
     return NGX_CONF_OK;
 }
@@ -589,18 +608,28 @@ static ngx_int_t ngx_http_session_rewrite_handler(ngx_http_request_t *req) {
     return NGX_DECLINED;
 }
 
-/* Internal option to globally enable rewrite handler for form input handling */
-typedef struct {
-    ngx_uint_t form_param_needed;
-} ngx_http_session_main_conf_t;
+/* Default size of the shared memory zone for the local session cache (1M) */
+#define NGX_HTTP_SESSION_LOCALCACHE_SIZE (1024 * 1024)
 
 static ngx_int_t ngx_http_session_main_init(ngx_conf_t *cf) {
     ngx_http_session_main_conf_t *smcf;
     ngx_http_core_main_conf_t *cmcf;
     ngx_http_handler_pt *h;
 
-    /* Do nothing if configuration has not been requested anywhere */
+    /* Allocate/initialize the session cache zone, if any configured */
     smcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_session_module);
+    if (smcf->localcache_needed) {
+        ngx_conf_init_size_value(smcf->localcache_size,
+                                 NGX_HTTP_SESSION_LOCALCACHE_SIZE);
+        if (ngx_http_session_cache_init_zone(cf, smcf) != NGX_OK) {
+            return NGX_ERROR;
+        }
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, cf->log, 0,
+                       "*** session manager: local cache zone %uz bytes",
+                       smcf->localcache_size);
+    }
+
+    /* Do nothing if configuration has not been requested anywhere */
     if (!smcf->form_param_needed) return NGX_OK;
 
     /* Otherwise, register our rewrite handler */
@@ -616,8 +645,32 @@ static ngx_int_t ngx_http_session_main_init(ngx_conf_t *cf) {
 }
 
 static void *ngx_http_session_create_main_conf(ngx_conf_t *cf) {
-    /* Note that form_param_needed is automatically zeroed by pcalloc */
-    return ngx_pcalloc(cf->pool, sizeof(ngx_http_session_main_conf_t));
+    ngx_http_session_main_conf_t *smcf;
+
+    /* Note that *_needed is automatically zeroed by pcalloc */
+    smcf = ngx_pcalloc(cf->pool, sizeof(ngx_http_session_main_conf_t));
+    if (smcf == NULL) return NULL;
+    smcf->localcache_size = NGX_CONF_UNSET_SIZE;
+
+    return smcf;
+}
+
+static char *ngx_http_session_localcache(ngx_conf_t *cf, ngx_command_t *cmd,
+                                         void *conf) {
+    ngx_http_session_loc_conf_t *slcf = conf;
+    ngx_http_session_main_conf_t *smcf;
+    char *err;
+
+    err = ngx_conf_set_sec_slot(cf, cmd, conf);
+    if (err != NGX_CONF_OK) return err;
+
+    /* Ensure cache zone requirement is recorded in main configuration */
+    if (slcf->localcache > 0) {
+        smcf = ngx_http_conf_get_module_main_conf(cf, ngx_http_session_module);
+        smcf->localcache_needed = NGX_TRUE;
+    }
+
+    return NGX_CONF_OK;
 }
 
 static char *ngx_http_session_form_parameter(ngx_conf_t *cf, ngx_command_t *cmd,
@@ -884,12 +937,13 @@ static void ngx_http_session_parse_oauth(ngx_http_request_t *req,
  * @return Suitable status return based on processing.
  */
 static ngx_int_t ngx_http_session_request_handler(ngx_http_request_t *req) {
+    ngx_str_t session_id, attrs, uri, args;
     ngx_http_session_loc_conf_t *slcf;
     ngx_http_session_request_ctx_t *ctx;
     ngx_http_session_form_ctx_t *fctx;
-    ngx_int_t la, lb, lc, ld, le;
-    ngx_str_t session_id;
+    ngx_int_t la, lb, lc, ld, le, rc;
     char *id_src = "n/a";
+    ngx_uint_t flags;
     uint8_t *ptr;
 
     /* Need our original configuration for processing */
@@ -955,11 +1009,47 @@ static ngx_int_t ngx_http_session_request_handler(ngx_http_request_t *req) {
                        "*** session manager: no session id found");
     }
 
+    /* All actions discard session cache, potential change or logout */
+    if ((slcf->sess_req == NGXMGR_SESSION_ACTION) && (session_id.len != 0)) {
+        ngx_http_session_cache_purge(req, &session_id);
+    }
+
+    /* Validate session against local cache, immediate result if valid */
+    if ((slcf->sess_req != NGXMGR_SESSION_ACTION) && (slcf->localcache > 0) &&
+            (session_id.len != 0)) {
+        rc = ngx_http_session_cache_validate(req, slcf, &session_id, &attrs);
+        if (rc == NGX_ERROR) return NGX_HTTP_INTERNAL_SERVER_ERROR;
+        if (rc == NGX_OK) {
+            ngx_log_debug0(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                           "*** session manager: local cache validated");
+            if (ngx_http_session_push_attributes(req, &attrs) != NGX_OK) {
+                return NGX_HTTP_INTERNAL_SERVER_ERROR;
+            }
+
+            /* This mirrors the upstream handling of X-Accel-Redirect */
+            uri = slcf->valid_redirect_target;
+            if ((uri.len != 0) && (uri.data[0] == '@')) {
+                return ngx_http_named_location(req, &uri);
+            }
+
+            ngx_str_null(&args);
+            flags = NGX_HTTP_LOG_UNSAFE;
+            if (ngx_http_parse_unsafe_uri(req, &uri, &args,
+                                          &flags) != NGX_OK) {
+                return NGX_HTTP_NOT_FOUND;
+            }
+            if (req->method != NGX_HTTP_HEAD) {
+                req->method = NGX_HTTP_GET;
+                req->method_name = ngx_http_core_get_method;
+            }
+            return ngx_http_internal_redirect(req, &uri, &args);
+        }
+    }
+
     /* Create the associated context for tracking the verification request */
     ctx = ngx_pcalloc(req->pool, sizeof(ngx_http_session_request_ctx_t));
     if (ctx == NULL) return NGX_HTTP_INTERNAL_SERVER_ERROR;
-
-    /* TODO - possible short-cut cache for local redirect/verify? */
+    ctx->session_id = session_id;
 
     /* And build the outbound verify request */
     ctx->request_length = 4 + 3 + (la = slcf->action.len) +
