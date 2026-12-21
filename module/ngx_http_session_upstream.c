@@ -121,15 +121,22 @@ static char *ngx_https_session_rcstr[] = {
 };
 
 /* Validator for incoming string sequences (URL and variables) */
+/* Rejects control characters (other than tab) to avoid header injection */
 static ngx_int_t ngx_http_session_validate_strlist(u_char *ptr, uint32_t len,
                                                    uint16_t *first) {
     ngx_int_t cnt = 0;
-    uint16_t l;
+    uint16_t l, idx;
+    u_char ch;
 
     while (len > 3) {
         l = ntohs(*((uint16_t *) ptr));
-        if (l > (len - 2)) return -1;
-        ptr += l + 2;
+        if (l > (len - 3)) return -1;
+        ptr += 2;
+        for (idx = 0; idx < l; idx++) {
+            ch = ptr[idx];
+            if (((ch < 0x20) && (ch != '\t')) || (ch == 0x7F)) return -1;
+        }
+        ptr += l;
         if (*(ptr++) != '\0') return -1;
         len -= l + 3;
         if (((cnt++) == 0) && (first != NULL)) *first = l;
