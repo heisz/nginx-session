@@ -389,8 +389,7 @@ typedef struct {
     /* Marking placeholder, this will be null for form handling */
     ngx_http_request_t *request;
 
-    /* Tracking elements for the body content handler */
-    ngx_int_t waiting;
+    /* Tracking element for the body content handler */
     ngx_int_t finished;
 
     /* Return information for form parameter information */
@@ -472,15 +471,11 @@ static void ngx_http_session_post_read(ngx_http_request_t *req) {
     ngx_chain_t *cl;
     ngx_buf_t *buf;
 
-    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
-                   "*** session manager: post read complete - %s",
-                   ((fctx->waiting) ? "waiting" : "initial request"));
+    ngx_log_debug0(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                   "*** session manager: post read complete");
 
     /* Mark finished so handler can exit */
     fctx->finished = 1;
-
-    /* I dunno what this is about but nginx locks up without it... */
-    req->main->count--;
 
     /* Parse the session identifier from the form content (hopefully) */
     if ((req->request_body != NULL) && (req->request_body->bufs != NULL)) {
@@ -536,11 +531,9 @@ static void ngx_http_session_post_read(ngx_http_request_t *req) {
         }
     }
 
-    /* If we were in a wait state, clear flag and re-enter the processing */
-    if (fctx->waiting) {
-        fctx->waiting = NGX_FALSE;
-        ngx_http_core_run_phases(req);
-    }
+    /* Always re-enter processing phases, rewrite handler finalizes w DONE */
+    req->write_event_handler = ngx_http_core_run_phases;
+    ngx_http_core_run_phases(req);
 }
 
 /* The rewrite handler executes everywhere, fast exit if not location enabled */
@@ -560,10 +553,14 @@ static ngx_int_t ngx_http_session_rewrite_handler(ngx_http_request_t *req) {
         return (fctx->finished) ? NGX_DECLINED : NGX_DONE;
     }
 
+    /* Subrequests share the main request body, nothing to do here */
+    if (req != req->main) return NGX_DECLINED;
+
     /* Immediate exit if rewrite not needed specifically for this location */
     slcf = ngx_http_get_module_loc_conf(req, ngx_http_session_module);
     if ((slcf == NULL) ||
-            ((slcf->form_param_name.len == 0) && (!slcf->form_param_enabled))) {
+            ((slcf->form_param_name.len == 0) &&
+                           (slcf->form_param_enabled != NGX_TRUE))) {
         /* Just pass it on to the next handler */
         return NGX_DECLINED;
     }
@@ -597,15 +594,13 @@ static ngx_int_t ngx_http_session_rewrite_handler(ngx_http_request_t *req) {
     /* Read the body and pass along to the next handler when done */
     rc = ngx_http_read_client_request_body(req, ngx_http_session_post_read);
     if ((rc == NGX_ERROR) || (rc >= NGX_HTTP_SPECIAL_RESPONSE)) return rc;
-    if (rc == NGX_AGAIN) {
-        /* Not done yet, signal continued form content read */
-        ngx_log_debug0(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
-                       "*** session manager: entering wait state for body");
-        fctx->waiting = NGX_TRUE;
-        return NGX_DONE;
-    }
 
-    return NGX_DECLINED;
+    /* From mirror module, release body read (failed read will finalize) */
+    ngx_log_debug1(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                   "*** session manager: body read %s",
+                   ((rc == NGX_AGAIN) ? "pending" : "complete"));
+    ngx_http_finalize_request(req, NGX_DONE);
+    return NGX_DONE;
 }
 
 /* Default size of the shared memory zone for the local session cache (1M) */
