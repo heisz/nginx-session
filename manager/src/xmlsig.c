@@ -235,14 +235,14 @@ static void validateReferences(WXMLLinkedElement **signedRefs,
     refScan = getFirstElement(signedInfo);
     while (refScan != NULL) {
         if (strcmp(refScan->name, "Reference") != 0) {
-            refScan = refScan->next;
+            refScan = getNextElement(refScan);
             continue;
         }
 
         /* All of the complexity is bundled to simplify cleanup */
         validateReference(signedRefs, refScan, idMap);
 
-        refScan = refScan->next;
+        refScan = getNextElement(refScan);
     }
 }
 
@@ -436,7 +436,7 @@ static void idScan(WXMLElement *elmnt, WXHashTable *idMap) {
 
     /* Find ID and insert, pushing NULL for duplicated instances */
     while (attr != NULL) {
-        if (strcasecmp(attr->name, "id") == 0) {
+        if ((attr->value != NULL) && (strcasecmp(attr->name, "id") == 0)) {
             if (!WXHash_InsertEntry(idMap, attr->value, elmnt,
                                     NULL, (void **) &oldEntry,
                                     WXHash_StrHashFn, WXHash_StrEqualsFn)) {
