@@ -332,10 +332,9 @@ static ngx_int_t ngx_http_session_var(ngx_http_request_t *req,
                                       ngx_http_variable_value_t *var,
                                       uintptr_t data) {
     ngx_str_t *name = (ngx_str_t *) data;
-    ngx_int_t len, vlen = name->len - var_pfx.len;
+    ngx_int_t len, nlen, alen, vlen = name->len - var_pfx.len;
     u_char *ptr, *arg = name->data + var_pfx.len;
     ngx_str_t *attributes = NULL;
-    uint16_t l;
 
     /* Ensure we are in response context and variables are defined */
     if ((attributes = ngx_http_get_session_attributes(req)) == NULL) {
@@ -347,20 +346,24 @@ static ngx_int_t ngx_http_session_var(ngx_http_request_t *req,
     /* Note that the content was validated during the original receipt/copy */
     ptr = (u_char *) attributes->data;
     len = attributes->len;
-    while (len > 0) {
-        l = ntohs(*((uint16_t *) ptr));
-        if ((l == vlen) && (memcmp(ptr + 2, arg, vlen) == 0)) {
-            var->data = ptr + l + 5;
-            var->len = ntohs(*((uint16_t *) (ptr + l + 3)));
+    /* But entry length can exceed 16 bits, so do not accumulate as such */
+    while (len >= 6) {
+        nlen = ntohs(*((uint16_t *) ptr));
+        if (len < (nlen + 6)) break;
+        alen = ntohs(*((uint16_t *) (ptr + nlen + 3)));
+        if (len < (nlen + alen + 6)) break;
+
+        if ((nlen == vlen) && (memcmp(ptr + 2, arg, vlen) == 0)) {
+            var->data = ptr + nlen + 5;
+            var->len = alen;
             var->valid = 1;
             var->no_cacheable = 0;
             var->not_found = 0;
             return NGX_OK;
         }
 
-        l += ntohs(*((uint16_t *) (ptr + l + 3))) + 6;
-        ptr += l;
-        len -= l;
+        ptr += nlen + alen + 6;
+        len -= nlen + alen + 6;
     }
 
     var->not_found = 1;
