@@ -222,9 +222,9 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
     uint16_t type_len, url_len, id_len;
     uint32_t resp_len, buff_len;
     ngx_table_elt_t *sess_hdr;
+    ngx_int_t cnt, completed;
     ngx_str_t attributes;
     u_char *ptr, code;
-    ngx_int_t cnt;
 
     ngx_log_debug0(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
                    "*** session manager: process header");
@@ -236,6 +236,9 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
     code = *(upstr->buffer.pos);
     upstr->length = resp_len + 4;
 
+    /* Capture completed state (for reuse), filter will complete if extended */
+    completed = (buff_len == resp_len + 4);
+
     if (code >= NGXMGR_ERROR_UNKNOWN) code = NGXMGR_ERROR_UNKNOWN;
     ngx_log_debug2(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
                    "*** session manager: manager response %s: %d bytes",
@@ -244,6 +247,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
     /* Five types of responses, the key one being the continue redirect! */
     if (code == NGXMGR_SESSION_INVALID) {
         /* Full response is required (but should be here, being empty) */
+        if (buff_len < resp_len + 4) return NGX_AGAIN;
 
         /*
          * See note below, also would have liked to return DECLINED so that
@@ -258,7 +262,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
             upstr->headers_in.content_length_n = 0;
             upstr->headers_in.status_n = NGX_HTTP_UNAUTHORIZED;
             upstr->buffer.pos += 4 + resp_len;
-            upstr->keepalive = 1;
+            upstr->keepalive = completed;
             return NGX_OK;
         } else {
             ngx_log_debug2(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
@@ -277,7 +281,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
             upstr->headers_in.content_length_n = 0;
             upstr->headers_in.status_n = NGX_HTTP_OK;
             upstr->buffer.pos += 4 + resp_len;
-            upstr->keepalive = 1;
+            upstr->keepalive = completed;
         }
 
         return NGX_OK;
@@ -328,7 +332,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         upstr->headers_in.content_length_n = 0;
         upstr->headers_in.status_n = NGX_HTTP_OK;
         upstr->buffer.pos += 4 + resp_len;
-        upstr->keepalive = 1;
+        upstr->keepalive = completed;
 
         return NGX_OK;
     }
@@ -399,7 +403,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         upstr->headers_in.status_n = NGX_HTTP_MOVED_TEMPORARILY;
         upstr->state->status = NGX_HTTP_MOVED_TEMPORARILY;
         upstr->buffer.pos += 4 + resp_len;
-        upstr->keepalive = 1;
+        upstr->keepalive = completed;
 
 
         return NGX_OK;
@@ -425,7 +429,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         upstr->headers_in.status_n = NGX_HTTP_MOVED_TEMPORARILY;
         upstr->state->status = NGX_HTTP_MOVED_TEMPORARILY;
         upstr->buffer.pos += 4 + resp_len;
-        upstr->keepalive = 1;
+        upstr->keepalive = completed;
 
         return NGX_OK;
     }
@@ -452,11 +456,18 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
                    upstr->buffer.pos + 6, type_len);
         req->headers_out.content_type_lowcase = NULL;
 
+        /* Direct responses can contain transient identities, do not cache */
+        sess_hdr = ngx_list_push(&(req->headers_out.headers));
+        if (sess_hdr == NULL) return NGX_ERROR;
+        sess_hdr->hash = 1;
+        ngx_str_set(&(sess_hdr->key), "Cache-Control");
+        ngx_str_set(&(sess_hdr->value), "no-store");
+
         /* Remainder is streamed from incoming response */
         upstr->headers_in.content_length_n = resp_len - 3 - type_len;
         upstr->headers_in.status_n = upstr->state->status = NGX_HTTP_OK;
         upstr->buffer.pos += 7 + type_len;
-        upstr->keepalive = 1;
+        upstr->keepalive = completed;
 
         return NGX_OK;
     }
@@ -474,7 +485,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         upstr->headers_in.status_n = upstr->state->status =
                                ntohs(*((uint16_t *) (upstr->buffer.pos + 4)));
         upstr->buffer.pos += 6;
-        upstr->keepalive = 1;
+        upstr->keepalive = completed;
 
         return NGX_OK;
     }
@@ -512,7 +523,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         upstr->headers_in.status_n = upstr->state->status =
                                ntohs(*((uint16_t *) (upstr->buffer.pos + 4)));
         upstr->buffer.pos += 9 + type_len;
-        upstr->keepalive = 1;
+        upstr->keepalive = completed;
 
         return NGX_OK;
     }
@@ -564,7 +575,9 @@ static ngx_int_t ngx_http_session_filter_init(void *data) {
      * happens after header processing.
      */
     upstr->length = upstr->headers_in.content_length_n;
-    upstr->keepalive = 1;
+
+    /* Connection is only reusable once the filter has consumed the content */
+    upstr->keepalive = (upstr->length == 0);
 
     return NGX_OK;
 }
@@ -576,6 +589,14 @@ static ngx_int_t ngx_http_session_filter(void *data, ssize_t bytes) {
     ngx_http_upstream_t *upstr = ctx->request->upstream;
     ngx_chain_t *cl, **ll;
     ngx_buf_t *b;
+
+    /* Handle incoming overrun for header-only request */
+    if (upstr->length == 0) {
+        ngx_log_error(NGX_LOG_WARN, ctx->request->connection->log, 0,
+                      "Session manager sent more data than message length");
+        upstr->keepalive = 0;
+        return NGX_OK;
+    }
 
     /* Allocate a free chain buffer onto the end of the upstream */
     ll = &(upstr->out_bufs); 
@@ -595,8 +616,19 @@ static ngx_int_t ngx_http_session_filter(void *data, ssize_t bytes) {
     cl->buf->flush = 1;
     cl->buf->memory = 1;
 
+    /* Likewise, error when content longer than indicated length */
+    if (bytes > upstr->length) {
+        ngx_log_error(NGX_LOG_WARN, ctx->request->connection->log, 0,
+                      "Session manager sent more data than message length");
+        cl->buf->last = cl->buf->pos + upstr->length;
+        upstr->length = 0;
+        upstr->keepalive = 0;
+        return NGX_OK;
+    }
+
     /* All this to get to this action... */
     upstr->length -= bytes;
+    if (upstr->length == 0) upstr->keepalive = 1;
 
     return NGX_OK;
 }
