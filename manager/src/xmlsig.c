@@ -13,6 +13,18 @@
 #include "hash.h"
 #include "log.h"
 
+/* Namespace/algorithm constants for signature verification */
+#define DS_NS_HREF "http://www.w3.org/2000/09/xmldsig#"
+#define EXC_C14N_ALG "http://www.w3.org/2001/10/xml-exc-c14n#"
+#define SHA224_ALG "http://www.w3.org/2001/04/xmldsig-more#sha224"
+#define SHA256_ALG "http://www.w3.org/2001/04/xmlenc#sha256"
+#define SHA384_ALG "http://www.w3.org/2001/04/xmldsig-more#sha384"
+#define SHA512_ALG "http://www.w3.org/2001/04/xmlenc#sha512"
+#define RSA_SHA224_ALG "http://www.w3.org/2001/04/xmldsig-more#rsa-sha224"
+#define RSA_SHA256_ALG "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
+#define RSA_SHA384_ALG "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"
+#define RSA_SHA512_ALG "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"
+
 /* This could be in toolkit someday, but it's pretty platform specific */
 
 /* Wrapper for logging OpenSSL errors */
@@ -137,32 +149,28 @@ static void validateReference(WXMLLinkedElement **signedRefs,
     }
 
     if ((mdctx = EVP_MD_CTX_new()) == NULL) goto memfail;
-    if (strcmp(attr->value,
-               "http://www.w3.org/2001/04/xmldsig-more#sha224") == 0) {
+    if (strcmp(attr->value, SHA224_ALG) == 0) {
         if ((rc = EVP_DigestInit(mdctx, EVP_sha224())) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
                         rc, (int) ERR_get_error());
             WXLog_OpenSSLErr(WXLOG_ERROR);
             goto errclean;
         }
-    } else if (strcmp(attr->value,
-                      "http://www.w3.org/2001/04/xmlenc#sha256") == 0) {
+    } else if (strcmp(attr->value, SHA256_ALG) == 0) {
         if ((rc = EVP_DigestInit(mdctx, EVP_sha256())) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
                         rc, (int) ERR_get_error());
             WXLog_OpenSSLErr(WXLOG_ERROR);
             goto errclean;
         }
-    } else if (strcmp(attr->value,
-                      "http://www.w3.org/2001/04/xmldsig-more#sha384") == 0) {
+    } else if (strcmp(attr->value, SHA384_ALG) == 0) {
         if ((rc = EVP_DigestInit(mdctx, EVP_sha384())) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
                         rc, (int) ERR_get_error());
             WXLog_OpenSSLErr(WXLOG_ERROR);
             goto errclean;
         }
-    } else if (strcmp(attr->value,
-                      "http://www.w3.org/2001/04/xmlenc#sha512") == 0) {
+    } else if (strcmp(attr->value, SHA512_ALG) == 0) {
         if ((rc = EVP_DigestInit(mdctx, EVP_sha512())) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
                         rc, (int) ERR_get_error());
@@ -267,8 +275,7 @@ static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
 
     /* Also, right now, this only works for XML Signature 1.1 */
     if ((sigElmnt->namespace != NULL) &&
-            (strcmp(sigElmnt->namespace->href,
-                    "http://www.w3.org/2000/09/xmldsig#") != 0)) {
+            (strcmp(sigElmnt->namespace->href, DS_NS_HREF) != 0)) {
         WXLog_Warn("Found <Signature> but unsupported version");
         return FALSE;
     }
@@ -284,8 +291,8 @@ static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
                                        "CanonicalizationMethod/@Algorithm",
                                        FALSE);
     if ((attr == NULL) || (attr->value == NULL) ||
-            (strncmp(attr->value,
-                     "http://www.w3.org/2001/10/xml-exc-c14n#", 39) != 0)) {
+            (strncmp(attr->value, EXC_C14N_ALG,
+                     sizeof(EXC_C14N_ALG) - 1) != 0)) {
         WXLog_Warn("Missing or unrecognized c14n algorithm: %s",
                    (((attr == NULL) || (attr->value == NULL)) ? "null" :
                                                                 attr->value));
@@ -330,8 +337,7 @@ static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
     /* Big switch for the supported signing options through OpenSSL */
     /* Note that the key contains the asymmetric encoding details */
     if ((mdctx = EVP_MD_CTX_new()) == NULL) goto memfail;
-    if (strcmp(attr->value,
-               "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256") == 0) {
+    if (strcmp(attr->value, RSA_SHA256_ALG) == 0) {
         if ((rc = EVP_DigestVerifyInit(mdctx, NULL, EVP_sha256(),
                                        NULL, key)) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
@@ -339,8 +345,7 @@ static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
             WXLog_OpenSSLErr(WXLOG_ERROR);
             goto errclean;
         }
-    } else if (strcmp(attr->value,
-                    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha224") == 0) {
+    } else if (strcmp(attr->value, RSA_SHA224_ALG) == 0) {
         if ((rc = EVP_DigestVerifyInit(mdctx, NULL, EVP_sha224(),
                                        NULL, key)) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
@@ -348,17 +353,7 @@ static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
             WXLog_OpenSSLErr(WXLOG_ERROR);
             goto errclean;
         }
-    } else if (strcmp(attr->value,
-                    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256") == 0) {
-        if ((rc = EVP_DigestVerifyInit(mdctx, NULL, EVP_sha256(),
-                                       NULL, key)) != 1) {
-            WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
-                        rc, (int) ERR_get_error());
-            WXLog_OpenSSLErr(WXLOG_ERROR);
-            goto errclean;
-        }
-    } else if (strcmp(attr->value,
-                    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384") == 0) {
+    } else if (strcmp(attr->value, RSA_SHA384_ALG) == 0) {
         if ((rc = EVP_DigestVerifyInit(mdctx, NULL, EVP_sha384(),
                                        NULL, key)) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
@@ -366,8 +361,7 @@ static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
             WXLog_OpenSSLErr(WXLOG_ERROR);
             goto errclean;
         }
-    } else if (strcmp(attr->value,
-                    "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512") == 0) {
+    } else if (strcmp(attr->value, RSA_SHA512_ALG) == 0) {
         if ((rc = EVP_DigestVerifyInit(mdctx, NULL, EVP_sha512(),
                                        NULL, key)) != 1) {
             WXLog_Error("Error in EVP_DigestVerifyInit(): %d/%d",
