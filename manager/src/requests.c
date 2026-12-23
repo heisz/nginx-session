@@ -7,6 +7,7 @@
  */
 #include "stdconfig.h"
 #include <arpa/inet.h>
+#include <ctype.h>
 #include "manager.h"
 #include "socket.h"
 #include "log.h"
@@ -171,6 +172,24 @@ static char *readReqEntry(char **ptr, int *len) {
     return retval;
 }
 
+/* Maximum length of the source address (IPv6 with zone or unix: path) */
+#define MAX_SOURCE_ADDR_LEN 128
+
+/* Loosely validate the source address to avoid penetration cases */
+static int validSourceAddr(char *addr) {
+    char *ptr = addr;
+
+    if ((*addr == '\0') || (strlen(addr) > MAX_SOURCE_ADDR_LEN)) return FALSE;
+    while (*ptr != '\0') {
+        if ((!isalnum((uint8_t) *ptr)) && (strchr(".:%_/-[]", *ptr) == NULL)) {
+            return FALSE;
+        }
+        ptr++;
+    }
+
+    return TRUE;
+}
+
 /**
  * Process a received request from the nginx module, responses are queued
  * on the connection using one of the above methods.
@@ -237,7 +256,8 @@ static void processRequest(NGXModuleConnection *conn) {
         return;
     }
 
-    if ((sourceIpAddr = readReqEntry(&ptr, &len)) == NULL) {
+    if (((sourceIpAddr = readReqEntry(&ptr, &len)) == NULL) ||
+            (!validSourceAddr(sourceIpAddr))) {
         WXLog_Error("Protocol error, invalid source IP address");
         NGXMGR_IssueErrorResponse(conn, 500, "Internal Manager Error",
                             "Internal Error: invalid message protocol...");
@@ -261,7 +281,7 @@ static void processRequest(NGXModuleConnection *conn) {
 
     /* Generate session log entry if enabled (discarding query args/tokens) */
     if (GlobalData.sessionLogFile != NULL) {
-        NGXMGR_SessionLog("%s%s%s[%s:%s->%s] %.*s", profile->name,
+        NGXMGR_SessionLog("%s%s%s[%.8s...:%s->%s] %.*s", profile->name,
                           ((action != NULL) ? ":" : ""),
                           ((action != NULL) ? action : ""),
                           sessionId, sourceIpAddr,
