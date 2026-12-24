@@ -7,6 +7,8 @@
  */
 #include "stdconfig.h"
 #include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
 #include <openssl/rand.h>
 #include "manager.h"
 #include "hash.h"
@@ -21,8 +23,8 @@ static WXThread_Mutex sessionLogLock = WXTHREAD_MUTEX_STATIC_INIT;
 #define SESSION_LOG_LIMIT 4096
 void NGXMGR_SessionLog(const char *format, ...) {
     char message[SESSION_LOG_LIMIT];
+    int idx, len;
     va_list ap;
-    int len;
 
     /* Quick check to avoid lock/format if logging inactive */
     if (GlobalData.sessionLogFile == NULL) return;
@@ -35,6 +37,12 @@ void NGXMGR_SessionLog(const char *format, ...) {
     len += vsnprintf(message + len, SESSION_LOG_LIMIT - len, format, ap);
     va_end(ap);
     if (len > SESSION_LOG_LIMIT - 3) len = SESSION_LOG_LIMIT - 3;
+
+    /* Discard control characters from request data */
+    for (idx = 0; idx < len; idx++) {
+        if ((((uint8_t) message[idx]) < 0x20) ||
+                (((uint8_t) message[idx]) == 0x7F)) message[idx] = '?';
+    }
     (void) strcpy(message + len, "\n");
 
     /* Write under lock with recheck in case of reconfigure */
@@ -48,14 +56,21 @@ void NGXMGR_SessionLog(const char *format, ...) {
 
 /* (Re)open the session log according to configuration */
 void NGXMGR_ReopenSessionLog() {
+    int fd;
+
     (void) WXThread_MutexLock(&sessionLogLock);
     if (GlobalData.sessionLogFile != NULL) {
         (void) fclose(GlobalData.sessionLogFile);
         GlobalData.sessionLogFile = NULL;
     }
     if (GlobalData.sessionLogFileName != NULL) {
-        GlobalData.sessionLogFile =
-                         fopen(GlobalData.sessionLogFileName, "a+");
+        /* Create owner-only, the log details session/user activity */
+        fd = open(GlobalData.sessionLogFileName,
+                  O_WRONLY | O_APPEND | O_CREAT, 0600);
+        if (fd >= 0) {
+            GlobalData.sessionLogFile = fdopen(fd, "a");
+            if (GlobalData.sessionLogFile == NULL) (void) close(fd);
+        }
         if (GlobalData.sessionLogFile == NULL) {
             WXLog_Error("Unable to open logging file: %s", strerror(errno));
         }
@@ -249,20 +264,25 @@ char *NGXMGR_GenerateSessionId(int idlen) {
 static void flushSessionRecord(void *arg) {
     NGXMGRSession *session = (NGXMGRSession *) arg;
     WXDBConnection *dbconn;
-    char cmdbuff[1024];
+    WXDBStatement *stmt;
 
     /* Delete the associated session record */
     dbconn = NGXMGR_ObtainDBConnection();
     if (dbconn == NULL) {
         WXLog_Error("Failed to obtain connection to flush session");
     } else {
-        (void) sprintf(cmdbuff,
-                       "DELETE FROM ngxsessionmgr.sessions "
-                       "WHERE session_id = '%s'", session->sessionId);
-        if (WXDBConnection_Execute(dbconn, cmdbuff) < 0) {
+        stmt = WXDBConnection_Prepare(dbconn,
+                                      "DELETE FROM ngxsessionmgr.sessions "
+                                      "WHERE session_id = ?");
+        if ((stmt == NULL) ||
+                (WXDBStatement_BindString(stmt, 0,
+                                          session->sessionId) != WXDRC_OK) ||
+                (WXDBStatement_Execute(stmt) != WXDRC_OK)) {
             WXLog_Error("Unexpected error purging historical sessions: %s",
-                        WXDB_GetLastErrorMessage(dbconn));
+                        WXDB_GetLastErrorMessage((stmt != NULL) ?
+                                            (void *) stmt : (void *) dbconn));
         }
+        if (stmt != NULL) WXDBStatement_Close(stmt);
 
         NGXMGR_ReturnDBConnection(dbconn);
     }
@@ -287,21 +307,21 @@ int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
     if (session != NULL) {
         if (currentTm > session->expiry) {
             /* Max session lifespan */
-            NGXMGR_SessionLog("[%s:%s] session expired",
+            NGXMGR_SessionLog("[%.8s...:%s] session expired",
                               sessionId, sourceIpAddr);
             sessionIsValid = FALSE;
         } else if ((GlobalData.sessionIdleTime > 0) &&
                        ((currentTm - session->lastAccess) >
                                            GlobalData.sessionIdleTime)) {
             /* Idle timeout */
-            NGXMGR_SessionLog("[%s:%s] idle session timeout",
+            NGXMGR_SessionLog("[%.8s...:%s] idle session timeout",
                               sessionId, sourceIpAddr);
             sessionIsValid = FALSE;
         } else if (GlobalData.sessionIPLocked || profileIPLocked) {
             /* Session is valid only if IP address has not changed */
             sessionIsValid = (strcmp(session->sourceIpAddr, sourceIpAddr) == 0);
             if (!sessionIsValid) {
-                NGXMGR_SessionLog("[%s:%s] session moved (was %s)",
+                NGXMGR_SessionLog("[%.8s...:%s] session moved (was %s)",
                                   sessionId, sourceIpAddr,
                                   session->sourceIpAddr);
             }
@@ -349,10 +369,25 @@ int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
 static int encodeAttribute(WXDictionary *dict, const char *key,
                            const char *val, void *userData) {
     WXBuffer *buffer = (WXBuffer *) userData;
+    size_t klen = strlen(key), vlen = strlen(val), offset, idx;
+    uint8_t *ptr;
 
-    return (WXBuffer_Pack(buffer, "na*cna*c",
-                          (uint16_t) strlen(key), key, (uint8_t) 0,
-                          (uint16_t) strlen(val), val, (uint8_t) 0) == NULL);
+    offset = buffer->length;
+    if (WXBuffer_Pack(buffer, "na*cna*c",
+                      (uint16_t) klen, key, (uint8_t) 0,
+                      (uint16_t) vlen, val, (uint8_t) 0) == NULL) return TRUE;
+
+    /* Discard control characters (other than tab), avoid header injection */
+    ptr = buffer->buffer + offset + 2;
+    for (idx = 0; idx < klen; idx++, ptr++) {
+        if (((*ptr < 0x20) && (*ptr != '\t')) || (*ptr == 0x7F)) *ptr = ' ';
+    }
+    ptr += 3;
+    for (idx = 0; idx < vlen; idx++, ptr++) {
+        if (((*ptr < 0x20) && (*ptr != '\t')) || (*ptr == 0x7F)) *ptr = ' ';
+    }
+
+    return FALSE;
 }
 
 /* Allocate a session instance, based on external authentication actions */
@@ -363,8 +398,9 @@ void NGXMGR_AllocateNewSession(int userId, char *sourceIpAddr, time_t expiry,
                                NGXMGR_CompleteSessionHandler handler) {
     NGXMGRSession *session;
     WXDBConnection *dbconn;
-    char *ptr, *cmdbuff;
-    int idx;
+    WXDBStatement *stmt;
+    char *ptr, *hattrs;
+    int idx, lifespan;
 
     /* Build the session tracking instance */
     if (destURL == NULL) destURL = "/index.html";
@@ -398,45 +434,64 @@ void NGXMGR_AllocateNewSession(int userId, char *sourceIpAddr, time_t expiry,
         if (dbconn == NULL) {
             WXLog_Error("Failed to obtain connection to record session");
         } else {
-            cmdbuff = (char *) WXMalloc(session->attributes.length * 2 +
-                                        GlobalData.sessionIdLen + 256);
-            if (cmdbuff == NULL) {
+            /* Attributes are bound as hex text, decoded into the bytea */
+            hattrs = (char *) WXMalloc(session->attributes.length * 2 + 1);
+            if (hattrs == NULL) {
                 NGXMGR_ReturnDBConnection(dbconn);
                 goto memfail;
             }
-
-            (void) sprintf(cmdbuff,
-                           "INSERT INTO ngxsessionmgr.sessions ("
-                                "user_id, session_id, source_ipaddr, "
-                                "established, expires, attributes) "
-                           "VALUES (%d, '%s', '%s', NOW(), "
-                                   "NOW() + interval '%d seconds', '\\x",
-                           userId, session->sessionId, session->sourceIpAddr,
-                           (int) (session->expiry - session->established));
-            ptr = cmdbuff + strlen(cmdbuff);
+            ptr = hattrs;
             for (idx = 0; idx < session->attributes.length; idx++) {
                 (void) sprintf(ptr, "%02x", session->attributes.buffer[idx]);
                 ptr += 2;
             }
-            (void) sprintf(ptr, "')");
+            *ptr = '\0';
 
-            if (WXDBConnection_Execute(dbconn, cmdbuff) < 0) {
+            /* All values are bound, source address is from the request */
+            lifespan = (int) (session->expiry - session->established);
+            stmt = WXDBConnection_Prepare(dbconn,
+                                "INSERT INTO ngxsessionmgr.sessions ("
+                                    "user_id, session_id, source_ipaddr, "
+                                    "established, expires, attributes) "
+                                "VALUES (?, ?, ?, NOW(), "
+                                         "NOW() + CAST(? AS INTEGER) * "
+                                             "INTERVAL '1 second', "
+                                         "DECODE(?, 'hex'))");
+            if ((stmt == NULL) ||
+                    (WXDBStatement_BindInt(stmt, 0, userId) != WXDRC_OK) ||
+                    (WXDBStatement_BindString(stmt, 1,
+                                    session->sessionId) != WXDRC_OK) ||
+                    (WXDBStatement_BindString(stmt, 2,
+                                    session->sourceIpAddr) != WXDRC_OK) ||
+                    (WXDBStatement_BindInt(stmt, 3, lifespan) != WXDRC_OK) ||
+                    (WXDBStatement_BindString(stmt, 4,
+                                              hattrs) != WXDRC_OK) ||
+                    (WXDBStatement_Execute(stmt) != WXDRC_OK)) {
                 WXLog_Error("Unexpected error inserting session record: %s",
-                            WXDB_GetLastErrorMessage(dbconn));
+                            WXDB_GetLastErrorMessage((stmt != NULL) ?
+                                             (void *) stmt : (void *) dbconn));
             }
+            if (stmt != NULL) WXDBStatement_Close(stmt);
+            WXFree(hattrs);
 
-            (void) sprintf(cmdbuff,
-                           "INSERT INTO ngxsessionmgr.access ("
-                                "user_id, session_id, source_ipaddr, "
-                                "accessed) "
-                           "VALUES (%d, '%s', '%s', NOW())",
-                           userId, session->sessionId, session->sourceIpAddr);
-            if (WXDBConnection_Execute(dbconn, cmdbuff) < 0) {
+            stmt = WXDBConnection_Prepare(dbconn,
+                                "INSERT INTO ngxsessionmgr.access ("
+                                    "user_id, session_id, source_ipaddr, "
+                                    "accessed) "
+                                "VALUES (?, ?, ?, NOW())");
+            if ((stmt == NULL) ||
+                    (WXDBStatement_BindInt(stmt, 0, userId) != WXDRC_OK) ||
+                    (WXDBStatement_BindString(stmt, 1,
+                                    session->sessionId) != WXDRC_OK) ||
+                    (WXDBStatement_BindString(stmt, 2,
+                                    session->sourceIpAddr) != WXDRC_OK) ||
+                    (WXDBStatement_Execute(stmt) != WXDRC_OK)) {
                 WXLog_Error("Unexpected error inserting access record: %s",
-                            WXDB_GetLastErrorMessage(dbconn));
+                            WXDB_GetLastErrorMessage((stmt != NULL) ?
+                                             (void *) stmt : (void *) dbconn));
             }
+            if (stmt != NULL) WXDBStatement_Close(stmt);
 
-            WXFree(cmdbuff);
             NGXMGR_ReturnDBConnection(dbconn);
         }
     }
@@ -454,7 +509,7 @@ void NGXMGR_AllocateNewSession(int userId, char *sourceIpAddr, time_t expiry,
     }
 
     /* Track for audit and debugging */
-    NGXMGR_SessionLog("[%s:%s] session established (expiry: %lld s)",
+    NGXMGR_SessionLog("[%.8s...:%s] session established (expiry: %lld s)",
                       session->sessionId, sourceIpAddr,
                       (long long) (session->expiry - session->established));
 
