@@ -139,7 +139,8 @@ resource access through the Nginx session management module:
 Performs a response redirection based on the validity of the session as
 determined from the session control parameters described earlier.  _address_
 specifies the connection information of the session manager instance and can
-be either a direct host:port combination or a reference to a server group.
+be either a direct host:port combination or a reference to a server group
+(which can use a Unix domain socket, see _bindAddress_ in _ngxsessmgr.cfg_).
 _profile_ indicates the manager configuration profile (see below) that
 defines session verification options.  _valid_ specifies an Nginx address to
 redirect to if the session is determined to be valid (typically a private

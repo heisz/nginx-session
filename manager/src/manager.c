@@ -53,6 +53,7 @@ static WXHashTable authProfiles;
 NGXMGRGlobalDataType GlobalData = {
     /* svcBindAddr = */ NULL /* 127.0.0.1 */,
     /* svcBindService = */ NULL /* 5344 */,
+    /* svcSocketGroup = */ NULL,
     /* maxRequestSize = */ 1048576,
     /* schedulerProcessors = */ 0,
 
@@ -82,6 +83,8 @@ static WXJSONBindDefn cfgBindings[] = {
       offsetof(NGXMGRGlobalDataType, svcBindAddr), FALSE },
     { "service.bindPort", WXJSONBIND_STR,
       offsetof(NGXMGRGlobalDataType, svcBindService), FALSE },
+    { "service.socketGroup", WXJSONBIND_STR,
+      offsetof(NGXMGRGlobalDataType, svcSocketGroup), FALSE },
     { "service.maxRequestSize", WXJSONBIND_SIZE,
       offsetof(NGXMGRGlobalDataType, maxRequestSize), FALSE },
 
@@ -401,7 +404,7 @@ void NGXMGR_ReturnDBConnection(WXDBConnection *conn) {
  * Where all of the fun begins!
  */
 int main(int argc, char **argv) {
-    int rc, idx, daemonMode = -1, procCount, sigFd;
+    int rc, idx, daemonMode = -1, procCount, sigFd, sharedDir;
     char *rootDir = NULL, *svc, *addr;
     WXSocket svcConnectHandle;
     WXThread netPollThread;
@@ -475,11 +478,19 @@ int main(int argc, char **argv) {
                                                 GlobalData.svcBindAddr;
     svc = (GlobalData.svcBindService == NULL) ? "5344" :
                                                   GlobalData.svcBindService;
-    WXLog_Info("Listening on %s:%s for incoming requests", addr, svc);
-    if (WXSocket_OpenTCPServer(addr, svc, &svcConnectHandle) != WXNRC_OK) {
+    if (strncmp(addr, "unix:", 5) == 0) {
+        WXLog_Info("Listening on %s for incoming requests", addr);
+    } else {
+        WXLog_Info("Listening on %s:%s for incoming requests", addr, svc);
+    }
+    if (WXSocket_OpenServer(addr, svc, GlobalData.svcSocketGroup, &sharedDir,
+                            &svcConnectHandle) != WXNRC_OK) {
         WXLog_Error("Failed to open primary bind socket: %s",
                     WXSocket_GetErrorStr(WXSocket_GetLastErrNo()));
         exit(1);
+    }
+    if (sharedDir) {
+        WXLog_Warn("Socket directory externally writable, impersonable");
     }
 
     /* Force connect socket to non-blocking to cleanly handle multi-connect */

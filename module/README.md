@@ -293,6 +293,18 @@ Details:
 Define the manager itself as a standard `upstream` block and refer to it by
 name (or give `host:port` directly).
 
+When both run on the same host, prefer a Unix domain socket. Verify that the
+specified directory is not externally writable to prevent impersonation.
+Specify `unix: <sockname>` in the `upstream` block and that `socketGroup`
+is specified in the configuration to include the Nginx worker process account.
+
+```
+"service": {
+    "bindAddress": "unix:/run/ngxsessmgr.sock",
+    "socketGroup": "www-data"
+}
+```
+
 ### Session Identification (http / server / location / if)
 
 | Directive                                  | Notes |

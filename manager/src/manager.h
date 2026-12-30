@@ -1,7 +1,7 @@
 /**
  * Shared definitions for the session manager elements.
  *
- * Copyright (C) 2018-2021 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -20,11 +20,14 @@
 
 /* Storage type and global reference to process configuration settings */
 typedef struct {
-    /* Interface/address to listen for requests on (default: 127.0.0.1) */
+    /* Address or unix:<path> to listen for requests on (default: 127.0.0.1) */
     char *svcBindAddr;
 
     /* Bind port/service for client connections/requests (default: 5344) */
     char *svcBindService;
+
+    /* Group allowed to connect to the Unix socket (default: process group) */
+    char *svcSocketGroup;
 
     /* Maximum accepted request size from the module (default: 1MB) */
     size_t maxRequestSize;
