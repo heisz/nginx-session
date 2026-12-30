@@ -350,6 +350,18 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
             return NGX_HTTP_UPSTREAM_INVALID_HEADER;
         }
 
+        /* Verify sid is the first entry (for below) and grab/verify length */
+        id_len = 0;
+        ptr = upstr->buffer.pos + url_len + 7;
+        if ((ctx->slcf->cookie_name.len != 0) &&
+                ((cnt < 3) || (ntohs(*((uint16_t *) ptr)) != 3) ||
+                 (ngx_memcmp(ptr + 2, "sid", 3) != 0) ||
+                 ((id_len = ntohs(*((uint16_t *) (ptr + 6)))) == 0))) {
+            ngx_log_error(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                          "*** session manager: invalid manager session id");
+            return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+        }
+
         /* Set up the redirect header (TODO - handle @ internal redirect?) */
         /* Or handle empty local configuration? */
         req->headers_out.location = ngx_list_push(&(req->headers_out.headers));
@@ -377,8 +389,7 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
             ngx_str_set(&(sess_hdr->key), "Set-Cookie");
             sess_hdr->value.len =
                    ctx->slcf->cookie_name.len + 1 + 
-                   (id_len = ntohs(*((uint16_t *) (attributes.data + 6)))) +
-                   8 + ctx->slcf->cookie_flags.len;
+                   id_len + 8 + ctx->slcf->cookie_flags.len;
             sess_hdr->value.data = ngx_palloc(req->pool, sess_hdr->value.len);
             if (sess_hdr->value.data == NULL) return NGX_ERROR;
             ptr = sess_hdr->value.data;
