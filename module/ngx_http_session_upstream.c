@@ -145,6 +145,21 @@ static ngx_int_t ngx_http_session_validate_strlist(u_char *ptr, uint32_t len,
     return cnt;
 }
 
+/* Validate session id from manager to avoid cookie corruption */
+static ngx_int_t ngx_http_session_valid_id(u_char *ptr, uint16_t len) {
+    u_char ch;
+
+    while (len-- > 0) {
+        ch = *(ptr++);
+        if (((ch < 'A') || (ch > 'Z')) && ((ch < 'a') || (ch > 'z')) &&
+                ((ch < '0') || (ch > '9')) && (ch != '_') && (ch != '.')) {
+            return NGX_FALSE;
+        }
+    }
+
+    return NGX_TRUE;
+}
+
 /**
  * Ugh, another long problem with a somewhat ugly solution.  Originally the
  * idea was to store the attributes in the module context.  However, when an
@@ -356,7 +371,8 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         if ((ctx->slcf->cookie_name.len != 0) &&
                 ((cnt < 3) || (ntohs(*((uint16_t *) ptr)) != 3) ||
                  (ngx_memcmp(ptr + 2, "sid", 3) != 0) ||
-                 ((id_len = ntohs(*((uint16_t *) (ptr + 6)))) == 0))) {
+                 ((id_len = ntohs(*((uint16_t *) (ptr + 6)))) == 0) ||
+                 (!ngx_http_session_valid_id(ptr + 8, id_len)))) {
             ngx_log_error(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
                           "*** session manager: invalid manager session id");
             return NGX_HTTP_UPSTREAM_INVALID_HEADER;
