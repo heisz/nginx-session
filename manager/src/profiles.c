@@ -234,10 +234,10 @@ typedef struct {
     /* Required configuration elements */
     char *signOnURL;
     char *idpEntityId;
-
-    /* Optional elements depending on IdP and validation requirements */
     char *assertionConsumerURL;
     char *entityId;
+
+    /* Optional elements depending on IdP and validation requirements */
     char *providerName;
     char *destination;
     int forceAuthn;
@@ -313,9 +313,9 @@ static WXJSONBindDefn samlBindings[] = {
 
     { "entityId", WXJSONBIND_STR,
       offsetof(SAMLProfile, entityId), TRUE },
-
     { "assertionConsumerURL", WXJSONBIND_STR,
-      offsetof(SAMLProfile, assertionConsumerURL), FALSE },
+      offsetof(SAMLProfile, assertionConsumerURL), TRUE },
+
     { "providerName", WXJSONBIND_STR,
       offsetof(SAMLProfile, providerName), FALSE },
     { "destination", WXJSONBIND_STR,
@@ -847,13 +847,14 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
                                    TRUE) == NULL) goto memfail;
     }
 
-    /* TODO - Assertion consumer URL? */
+    /* Required in config, response Destination/Recipient must match it */
+    if (WXML_AllocateAttribute(authnReqElmnt, "AssertionConsumerServiceURL",
+                               NULL, profile->assertionConsumerURL,
+                               TRUE) == NULL) goto memfail;
 
-    /* This is optional in config but often required */
-    if (profile->entityId != NULL) {
-        if (WXML_AllocateElement(authnReqElmnt, "Issuer", samlNs,
-                                 profile->entityId, TRUE) == NULL) goto memfail;
-    }
+    /* Required in config, as it is the basis for audience validation */
+    if (WXML_AllocateElement(authnReqElmnt, "Issuer", samlNs,
+                             profile->entityId, TRUE) == NULL) goto memfail;
 
     /* TODO - name ID policy for AllowCreate support? */
 
@@ -1144,6 +1145,39 @@ verifyfail:
     goto cleanup;
 }
 
+/*
+ * Validate the audience restrictions of an assertion against the entity id.
+ * Per SAML core 2.5.1.4, AudienceRestriction must be satisfied (matched by
+ * an Audience element).
+ */
+static int validateAudience(WXMLElement *assertion, char *entityId) {
+    WXMLElement *conds, *restr, *aud;
+    int restrCnt = 0, matched;
+
+    conds = WXML_Find(assertion, "/Conditions", FALSE);
+    if (conds == NULL) return FALSE;
+
+    for (restr = conds->children; restr != NULL; restr = restr->next) {
+        if ((restr->name == NULL) ||
+                (strcmp(restr->name, "AudienceRestriction") != 0)) continue;
+        restrCnt++;
+
+        matched = FALSE;
+        for (aud = restr->children; aud != NULL; aud = aud->next) {
+            if ((aud->name != NULL) && (strcmp(aud->name, "Audience") == 0) &&
+                    (aud->content != NULL) &&
+                    (strcmp(aud->content, entityId) == 0)) {
+                matched = TRUE;
+                break;
+            }
+        }
+        if (!matched) return FALSE;
+    }
+
+    /* There must be at least one (see 4.1.4.2) */
+    return (restrCnt > 0);
+}
+
 /* Process SAML commands, establish login completion or logout */
 static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
                       char *sourceIpAddr, char *data, int dataLen) {
@@ -1240,7 +1274,6 @@ static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
     }
     attr = (WXMLAttribute *) WXML_Find(root, "@Destination", FALSE);
     if ((attr != NULL) && (attr->value != NULL) &&
-            (profile->assertionConsumerURL != NULL) &&
             (strcmp(attr->value, profile->assertionConsumerURL) != 0)) {
         WXLog_Warn("Response Destination mismatch ('%s' vs. '%s')",
                    attr->value, profile->assertionConsumerURL);
@@ -1326,14 +1359,11 @@ static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
             conf = NULL;
         }
         if (conf != NULL) {
-            /* Only validate the acu if it is actually configured */
-            if (profile->assertionConsumerURL != NULL) {
-                if (strcmp(attr->value, profile->assertionConsumerURL) != 0) {
-                    WXLog_Warn("Assertion Subject Recipient mismatch "
-                               "('%s' vs. '%s'), skipping",
-                               attr->value, profile->assertionConsumerURL);
-                    conf = NULL;
-                }
+            if (strcmp(attr->value, profile->assertionConsumerURL) != 0) {
+                WXLog_Warn("Assertion Subject Recipient mismatch "
+                           "('%s' vs. '%s'), skipping",
+                           attr->value, profile->assertionConsumerURL);
+                conf = NULL;
             }
         }
 
@@ -1352,21 +1382,11 @@ static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
             conf = NULL;
         }
 
-        /* Validate Audience response, if provided */
-        if ((conf != NULL) &&
-                (((val = WXML_Find(node,
-                                   "/Conditions/AudienceRestriction/Audience",
-                                   FALSE)) == NULL) ||
-                     (val->content == NULL))) {
-            WXLog_Warn("Assertion missing Audience, skipping");
+        /* Audience must always be restricted to this entity (required) */
+        if ((conf != NULL) && (!validateAudience(node, profile->entityId))) {
+            WXLog_Warn("Assertion missing Audience or mismatched to "
+                       "EntityId '%s', skipping", profile->entityId);
             conf = NULL;
-        } else if ((conf != NULL) && (profile->entityId != NULL)) {
-            if (strcmp(val->content, profile->entityId) != 0) {
-                WXLog_Warn("Assertion Audience/EntityId mismatch "
-                           "('%s' vs '%s'), skipping", val->content,
-                           profile->entityId);
-                conf = NULL;
-            }
         }
 
         /* Must have a subject NameID for logging */
