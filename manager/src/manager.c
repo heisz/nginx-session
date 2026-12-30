@@ -12,6 +12,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <ctype.h>
+#include <openssl/sha.h>
 #include "manager.h"
 #include "buffer.h"
 #include "log.h"
@@ -162,14 +163,82 @@ NGXMGR_Profile *NGXMGR_GetProfile(const char *profileName) {
     return profile;
 }
 
+/* Failure cleanup, release allocated strings in the config instance */
+static void freeConfigStrings(NGXMGRGlobalDataType *cfg) {
+    char **str;
+    int idx;
+
+    for (idx = 0; idx < CFG_COUNT; idx++) {
+        if (cfgBindings[idx].type != WXJSONBIND_STR) continue;
+        str = (char **) (((char *) cfg) + cfgBindings[idx].offset);
+        if (*str != NULL) WXFree(*str);
+        *str = NULL;
+    }
+}
+
+/* Clone the global configuration into the given working instance */
+static int copyConfig(NGXMGRGlobalDataType *cfg) {
+    int idx, rc = TRUE;
+    char **str;
+
+    *cfg = GlobalData;
+    for (idx = 0; idx < CFG_COUNT; idx++) {
+        if (cfgBindings[idx].type != WXJSONBIND_STR) continue;
+        str = (char **) (((char *) cfg) + cfgBindings[idx].offset);
+        if (*str == NULL) continue;
+        *str = (char *) WXStrDup(*str);
+        if (*str == NULL) rc = FALSE;
+    }
+    if (!rc) freeConfigStrings(cfg);
+
+    return rc;
+}
+
+/*
+ * Atomically swap the settings in the provided configuration instance
+ * into the global configuration.  Does not release strings to avoid
+ * live update conflict (memory leak, not common occurence).
+ */
+static void publishConfig(NGXMGRGlobalDataType *cfg) {
+    char *src, *dst, *str, *prior;
+    int idx;
+
+    for (idx = 0; idx < CFG_COUNT; idx++) {
+        src = ((char *) cfg) + cfgBindings[idx].offset;
+        dst = ((char *) &GlobalData) + cfgBindings[idx].offset;
+
+        /* Swap driven by JSON datatype */
+        if (cfgBindings[idx].type == WXJSONBIND_STR) {
+            str = *((char **) src);
+            prior = *((char **) dst);
+            if ((str != NULL) && (prior != NULL) &&
+                    (strcmp(str, prior) == 0)) {
+                WXFree(str);
+            } else {
+                __atomic_store_n((char **) dst, str, __ATOMIC_RELEASE);
+            }
+        } else if (cfgBindings[idx].type == WXJSONBIND_BOOLEAN) {
+            __atomic_store_n((int *) dst, *((int *) src), __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n((size_t *) dst, *((size_t *) src),
+                             __ATOMIC_RELEASE);
+        }
+    }
+}
+
+/* Digest of the config, to detect reload without config change */
+static uint8_t configDigest[SHA256_DIGEST_LENGTH];
+
 /**
  * Core function to load (or reload) the configuration information for the
  * manager, from the command line specified configuration file.  Returns
  * TRUE on successful load/parse/install, FALSE on error.
  */
 static int parseConfiguration(int isReload) {
+    uint8_t digest[SHA256_DIGEST_LENGTH];
     char *ptr, *str, errMsg[1024];
     WXJSONValue *config, *profiles;
+    NGXMGRGlobalDataType newCfg;
     WXBuffer fileContent;
     int fd, inQuote = 0;
 
@@ -188,6 +257,14 @@ static int parseConfiguration(int isReload) {
         return FALSE;
     }
     (void) close(fd); fd = -1;
+
+    /* Only rebuild profiles if config changed, destroys pending sessions */
+    (void) SHA256(fileContent.buffer, fileContent.length, digest);
+    if ((isReload) && (memcmp(digest, configDigest, sizeof(digest)) == 0)) {
+        WXLog_Info("Configuration file is unchanged, nothing to reload");
+        WXBuffer_Destroy(&fileContent);
+        return TRUE;
+    }
 
     /* Remove comments, outside of quoted material */
     ptr = (char *) fileContent.buffer;
@@ -232,20 +309,25 @@ static int parseConfiguration(int isReload) {
         return FALSE;
     }
 
-    if (!WXJSON_Bind(config, &GlobalData, cfgBindings, CFG_COUNT,
-                     errMsg, sizeof(errMsg))) {
-        WXLog_Error("Configuration binding error: %s", errMsg);
+    /* Build from a working copy, swap for in-flight requests */
+    if (!copyConfig(&newCfg)) {
+        WXLog_Error("Memory failure allocating configuration");
         WXJSON_Destroy(config);
         return FALSE;
     }
-
-    /* Reset logging */
-    NGXMGR_ReopenSessionLog();
+    if (!WXJSON_Bind(config, &newCfg, cfgBindings, CFG_COUNT,
+                     errMsg, sizeof(errMsg))) {
+        WXLog_Error("Configuration binding error: %s", errMsg);
+        freeConfigStrings(&newCfg);
+        WXJSON_Destroy(config);
+        return FALSE;
+    }
 
     /* Initialize the profile map on first load */
     if (GlobalData.profiles->entries == NULL) {
         if (!WXHash_InitTable(GlobalData.profiles, 64)) {
             WXLog_Error("Memory failure allocating profile table");
+            freeConfigStrings(&newCfg);
             WXJSON_Destroy(config);
             return FALSE;
         }
@@ -255,13 +337,22 @@ static int parseConfiguration(int isReload) {
     profiles = WXJSON_Find(config, "profiles");
     if ((profiles == NULL) || (profiles->type != WXJSONVALUE_OBJECT)) {
         WXLog_Error("Missing or invalid object for 'profiles' entry");
+        freeConfigStrings(&newCfg);
         WXJSON_Destroy(config);
         return FALSE;
     }
+    publishConfig(&newCfg);
     (void) WXHash_Scan(&(profiles->value.oval), profileParse, NULL);
     WXJSON_Destroy(config);
+    (void) memcpy(configDigest, digest, sizeof(digest));
 
     return TRUE;
+}
+
+/* Determine the manager log file, from configuration or default */
+static const char *getManagerLogFile() {
+    return (GlobalData.managerLogFileName != NULL) ?
+               GlobalData.managerLogFileName : "/var/log/sessmgr.log";
 }
 
 /* Fiber method to process polled system signals (reconfig and halt) */
@@ -298,7 +389,15 @@ static void signalHandler(void *arg) {
         /* Reconfiguration signal... */
         if (sigEvent == WXTHREAD_SIG_RELOAD) {
             WXLog_Info("NGINX session manager reloading configuration...");
-            if (!parseConfiguration(TRUE)) {
+            rc = parseConfiguration(TRUE);
+
+            /* Always perform log reopen regardless, for rotation */
+            if (!WXLog_Reopen(getManagerLogFile())) {
+                WXLog_Error("Unable to open manager log file %s: %s",
+                            getManagerLogFile(), strerror(errno));
+            }
+            NGXMGR_ReopenSessionLog();
+            if (!rc) {
                 WXLog_Error("Configuration reload failed, prior retained");
             }
         }
@@ -449,16 +548,13 @@ int main(int argc, char **argv) {
         WXThread_DaemonStart(rootDir, "SMGR",
                              ((GlobalData.pidFileName != NULL) ?
                                  GlobalData.pidFileName : "/run/sessmgr.pid"),
-                             ((GlobalData.managerLogFileName != NULL) ?
-                                 GlobalData.managerLogFileName :
-                                 "/var/log/sessmgr.log"),
-                             NULL);
-
-        /* Note that daemonizing will have closed the session file */
-        NGXMGR_ReopenSessionLog();
+                             getManagerLogFile(), NULL);
     } else {
         WXLog_Init("SMGR", NULL);
     }
+
+    /* Open the session log outside of above (daemon closure) */
+    NGXMGR_ReopenSessionLog();
 
     /* Open the pipe for receiving process control signals */
     if (WXThread_SignalInit(&sigFd) != WXTRC_OK) {

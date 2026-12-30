@@ -10,6 +10,7 @@ After=network.target
 Type=forking
 PIDFile=/run/sessmgr.pid
 ExecStart=ngxsessmgr -r /var
+ExecReload=/bin/kill -HUP $MAINPID
 ExecStop=-/sbin/start-stop-daemon --quiet --stop --retry TERM/5 --pidfile /run/sessmgr.pid
 TimeoutStopSec=5
 KillMode=mixed

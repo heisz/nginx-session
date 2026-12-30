@@ -1,0 +1,19 @@
+#
+# Log rotation configuration file for the Nginx session manager.
+# Copy to /etc/logrotate.d/ngxsessmgr to access, adjusting the file names to
+# match the manager configuration (as well as any other desired rotation
+# settings).
+#
+/var/log/sessmgr.log /var/log/nginx-session.log {
+    weekly
+    rotate 8
+    missingok
+    notifempty
+    nocreate
+    compress
+    delaycompress
+    sharedscripts
+    postrotate
+        [ ! -f /run/sessmgr.pid ] || kill -HUP $(cat /run/sessmgr.pid)
+    endscript
+}

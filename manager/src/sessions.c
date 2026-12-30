@@ -56,26 +56,30 @@ void NGXMGR_SessionLog(const char *format, ...) {
 
 /* (Re)open the session log according to configuration */
 void NGXMGR_ReopenSessionLog() {
+    FILE *fp = NULL, *prior;
     int fd;
 
-    (void) WXThread_MutexLock(&sessionLogLock);
-    if (GlobalData.sessionLogFile != NULL) {
-        (void) fclose(GlobalData.sessionLogFile);
-        GlobalData.sessionLogFile = NULL;
-    }
+    /* Open first, swap in lock to avoid logging loss on error */
     if (GlobalData.sessionLogFileName != NULL) {
         /* Create owner-only, the log details session/user activity */
         fd = open(GlobalData.sessionLogFileName,
                   O_WRONLY | O_APPEND | O_CREAT, 0600);
         if (fd >= 0) {
-            GlobalData.sessionLogFile = fdopen(fd, "a");
-            if (GlobalData.sessionLogFile == NULL) (void) close(fd);
+            fp = fdopen(fd, "a");
+            if (fp == NULL) (void) close(fd);
         }
-        if (GlobalData.sessionLogFile == NULL) {
+        if (fp == NULL) {
+            /* Any prior log is still usable */
             WXLog_Error("Unable to open logging file: %s", strerror(errno));
+            return;
         }
     }
+
+    (void) WXThread_MutexLock(&sessionLogLock);
+    prior = GlobalData.sessionLogFile;
+    GlobalData.sessionLogFile = fp;
     (void) WXThread_MutexUnlock(&sessionLogLock);
+    if (prior != NULL) (void) fclose(prior);
 }
 
 /* Tracking structure for active session instances */
