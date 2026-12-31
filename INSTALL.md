@@ -65,7 +65,7 @@ $ make
 $ make install
 ```
 
-Which will install the `ngxsessmgr` binary in the target location (typically _\<prefix>/bin_) as well as copying an example configuration file to the configured sysconfdir location (typically _\<prefix>/etc_) which is the default origin for the manager configuration if not specified on the command line.
+Which will install the `ngxsessmgr` binary in the target location (typically _\<prefix>/bin_) as well as copying an example configuration file to the configured sysconfdir location (typically _\<prefix>/etc_) which is the default origin for the manager configuration if not specified on the command line.  As the configuration can contain secrets (such as the database password), the file is installed with owner-only (0600) permissions and an existing configuration file is never overwritten (permissions of an existing file are also left unchanged); if the manager is run as a different user, change the ownership accordingly and keep it unreadable by others.
 
 The `configure` script will also generate a _systemd_ service file (_ngx-session-manager.service_) with the correct details for the configured installation locations.  On systems that support _systemd_ service management, this file can be copied into the _/etc/systemd/system_ directory, after which the following two commands can be used to start the manager and register it to be restarted on system reboot:
 

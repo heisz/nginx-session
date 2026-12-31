@@ -53,9 +53,22 @@ endif
 
 ngxsessmgr_LDADD = @MYSQL_LIB@ @PGSQL_LIB@ @ZLIB_LIB@ @OPENSSL_LIB@ -lpthread -lm
 
-# Clone the example configuration file
+# Clone the example configuration file, retaining any existing (edited) one
 ngxsessmgr_confdir = $(sysconfdir)
-ngxsessmgr_conf_DATA = ../ngxsessmgr.cfg
+ngxsessmgr_conf = $(DESTDIR)$(ngxsessmgr_confdir)/ngxsessmgr.cfg
+
+# Configuration may contain secrets (database password), owner access only
+install-data-local:
+	$(MKDIR_P) "$(DESTDIR)$(ngxsessmgr_confdir)"
+	@if test -f "$(ngxsessmgr_conf)"; then \
+	  echo "Existing $(ngxsessmgr_conf) retained"; \
+	else \
+	  echo " $(INSTALL) -m 600 ../ngxsessmgr.cfg '$(ngxsessmgr_conf)'"; \
+	  $(INSTALL) -m 600 "$(srcdir)/../ngxsessmgr.cfg" "$(ngxsessmgr_conf)"; \
+	fi
+
+uninstall-local:
+	rm -f "$(ngxsessmgr_conf)"
 
 # Removes the automake/autoconf generated files for ultra-clean source tree
 MAINTAINERCLEANFILES = Makefile.in
