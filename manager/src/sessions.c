@@ -304,6 +304,9 @@ int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
     NGXMGRSession *session = NULL;
     int sessionIsValid = FALSE;
 
+    /* No session provided, never match (even if an empty id exists) */
+    if ((sessionId == NULL) || (*sessionId == '\0')) return FALSE;
+
     /* Pretty straightforward, lookup/validate under global MT lock */
     (void) WXThread_MutexLock(&sessionsLock);
     session = WXHash_GetEntry(&sessions, sessionId, WXHash_StrHashFn,

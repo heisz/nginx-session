@@ -9,6 +9,7 @@
 #include <stddef.h>
 #include <ctype.h>
 #include <openssl/evp.h>
+#include <openssl/crypto.h>
 #include <openssl/buffer.h>
 #include <openssl/x509.h>
 #include <openssl/pem.h>
@@ -291,6 +292,9 @@ typedef struct SAMLReqSession {
     char *reqSessionId, *destURL;
     time_t start;
 
+    /* Pending login cookie value, response must come from the same browser */
+    char *loginToken;
+
     /* Tracking references for the time-ordered list and source counter */
     struct SAMLReqSession *prev, *next;
     struct SAMLReqOrigin *origin;
@@ -466,6 +470,7 @@ static char *safeDestURL(char *uri) {
 
 /* Clean up for a session request, releases all data including record */
 static void freeReqSession(SAMLReqSession *reqSession) {
+    if (reqSession->loginToken != NULL) WXFree(reqSession->loginToken);
     if (reqSession->destURL != NULL) WXFree(reqSession->destURL);
     WXFree(reqSession->reqSessionId);
     WXFree(reqSession);
@@ -752,6 +757,7 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
     BIO *base64Enc = NULL, *base64Buff;
     SAMLReqSession *reqSession = NULL;
     char *deflateBuff = NULL;
+    char *loginToken = NULL;
     z_stream deflateStrm;
     WXBuffer buffer;
     BUF_MEM *bptr;
@@ -762,9 +768,11 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
     WXBuffer_InitLocal(&buffer, xmlBuff, sizeof(xmlBuff));
 
     /* Allocate and record a pending session instance */
-    /* Note: this is transient and signed, so doesn't need excessive length? */
-    sessReqId = NGXMGR_GenerateSessionId(24);
+    /* Req id is internal so just need to meet SAML 1.3.4 collision req */
+    sessReqId = NGXMGR_GenerateSessionId(32);
     if (sessReqId == NULL) goto memfail;
+    loginToken = NGXMGR_GenerateSessionId(GlobalData.sessionIdLen);
+    if (loginToken == NULL) goto memfail;
     reqSession = (SAMLReqSession *) WXMalloc(sizeof(SAMLReqSession));
     if (reqSession == NULL) goto memfail;
     reqSession->reqSessionId = (char *) WXStrDup(sessReqId);
@@ -774,6 +782,12 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
         goto memfail;
     }
     reqSession->destURL = NULL;
+    reqSession->loginToken = (char *) WXStrDup(loginToken);
+    if (reqSession->loginToken == NULL) {
+        freeReqSession(reqSession);
+        reqSession = NULL;
+        goto memfail;
+    }
     reqSession->start = time((time_t *) NULL);
     reqSession->prev = reqSession->next = NULL;
     reqSession->origin = NULL;
@@ -893,6 +907,7 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
                            "Internal Error: failure in SAML redirect");
         WXFree(deflateBuff);
         WXBuffer_Destroy(&buffer);
+        WXFree(loginToken);
         WXFree(sessReqId);
         return;
     }
@@ -912,17 +927,20 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
 
     /* Finally, generate and issue the encoded URL redirect/request instance */
     WXBuffer_Empty(&buffer);
-    if ((WXBuffer_Append(&buffer, profile->signOnURL,
-                         strlen(profile->signOnURL), TRUE) == NULL) ||
+    if ((WXBuffer_Pack(&buffer, "na*c", (uint16_t) strlen(loginToken),
+                       loginToken, (uint8_t) 0) == NULL) ||
+            (WXBuffer_Append(&buffer, profile->signOnURL,
+                             strlen(profile->signOnURL), TRUE) == NULL) ||
             (WXBuffer_Append(&buffer, "?SAMLRequest=", 13, TRUE) == NULL) ||
             (WXURL_EscapeURI(&buffer, bptr->data,
                              bptr->length) == NULL)) goto memfail;
 
     /* Tally ho! */
-    NGXMGR_IssueResponse(conn, NGXMGR_EXTERNAL_REDIRECT,
+    NGXMGR_IssueResponse(conn, NGXMGR_LOGIN_REDIRECT,
                          buffer.buffer, buffer.length);
     BIO_free_all(base64Enc);
     WXBuffer_Destroy(&buffer);
+    WXFree(loginToken);
     WXFree(sessReqId);
 
     return;
@@ -944,6 +962,7 @@ memfail:
         }
         (void) WXThread_MutexUnlock(&(profile->reqLock));
     }
+    if (loginToken != NULL) WXFree(loginToken);
     if (sessReqId != NULL) WXFree(sessReqId);
     WXLog_Error("Memory allocation failure!");
     NGXMGR_IssueErrorResponse(conn, 500, "Memory Error",
@@ -1180,7 +1199,8 @@ static int validateAudience(WXMLElement *assertion, char *entityId) {
 
 /* Process SAML commands, establish login completion or logout */
 static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
-                      char *sourceIpAddr, char *data, int dataLen) {
+                      char *sourceIpAddr, char *loginToken, char *data,
+                      int dataLen) {
     WXMLElement *root = NULL, *node, *chld, *prnt, *conf, *val, *attrs, *attv;
     char *ptr, *samlResp, *decSamlResp = NULL, errorMsg[1024], *nameId;
     char *reason = "processing error", *respInResponseTo;
@@ -1419,6 +1439,16 @@ static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
             if (reqSession == NULL) {
                 WXLog_Warn("Unsolicited or replay Assertion, skipping");
                 conf = NULL;
+            } else if ((loginToken == NULL) ||
+                         ((*loginToken != '\0') &&
+                           ((strlen(loginToken) !=
+                                  strlen(reqSession->loginToken)) ||
+                            (CRYPTO_memcmp(loginToken, reqSession->loginToken,
+                                           strlen(loginToken)) != 0)))) {
+                /* Login CSRF, response from browser that did not initiate */
+                WXLog_Warn("Assertion login cookie missing/mismatch, skipping");
+                freeReqSession(reqSession);
+                conf = NULL;
             } else {
                 /* Steal the destination for use in the redirect */
                 if (destURL != NULL) WXFree(destURL);
@@ -1541,10 +1571,11 @@ memfail:
 
 static void SAMLProcessAction(NGXMGR_Profile *prof, NGXModuleConnection *conn,
                               char *sourceIpAddr, char *request, char *action,
-                              char *sessionId, char *data, int dataLen) {
+                              char *sessionId, char *loginToken, char *data,
+                              int dataLen) {
     if ((action != NULL) && (strcmp(action, "login") == 0) &&
             (strncmp(request, "PST", 3) == 0)) {
-        SAMLLogin(prof, conn, sourceIpAddr, data, dataLen);
+        SAMLLogin(prof, conn, sourceIpAddr, loginToken, data, dataLen);
     } else {
         /* Log without query paramaters (tokens) */
         WXLog_Error("Unrecognized action/request: %s - %.*s",

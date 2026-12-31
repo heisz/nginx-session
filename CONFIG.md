@@ -189,6 +189,31 @@ This directive controls the various security options for the definition of the
 cookie.  The flag settings are case insensitive, can be specified in any
 order and *do not mix* with flags from higher contexts (to allow overrides).
 
+> Syntax: **session_login_cookie** _name_;  
+> Default: not applicable  
+> Context: main, http, server, location, if  
+
+Enables the pending login cookie of the given _name_, which binds a login
+through an external identity provider (such as SAML) to the browser that
+started it.  When a profile redirects the browser to the provider, the module
+sets this cookie to a random token held by the manager, and the login response
+from the provider is only accepted if it arrives with the matching cookie.
+This prevents an attacker from logging a victim's browser into the attacker's
+account (login CSRF), so it should be defined wherever external logins are
+used.  It is independent of **session_cookie**, which is not required.
+
+The cookie is always `HttpOnly; Secure; SameSite=None` (independent of
+**session_cookie_flags**), as the provider returns the response through a
+cross-site POST, so logins require HTTPS.  It is cleared once the session is
+established.  Only one login can be pending for each browser; if several are
+started (for example in multiple tabs) only the most recent will complete.
+
+The location that starts the login and the location that receives the
+provider response must both have this directive (most simply, define it at
+the server level).  If it is missing from the response location, the binding
+is silently not enforced; if it is missing from the starting location, the
+cookie is never set and every login is rejected.
+
 > Syntax: **session_localcache** _time_;  
 > Default: 0  
 > Context: main, http, server, location, if  

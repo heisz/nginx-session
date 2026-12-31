@@ -38,6 +38,12 @@ typedef enum NGXMGR_Command {
      *   sessionId: standard string containing externally provided session
      *              identifier or access token (note that one action could be
      *              logout).  Empty if undefined
+     *   [loginToken]: only appearing for the ACTION request, the value of the
+     *                 pending login cookie (see LOGIN_REDIRECT) that binds an
+     *                 authentication response to the browser that initiated
+     *                 the login.  Empty if the module has no login cookie
+     *                 configured (unbound), '-' if configured but the request
+     *                 did not carry a valid cookie (never matches)
      *   sourceIpAddr: standard string containing IP address of the source
      *                 request, for logging and optional validation
      *   request: standard string containing amalgamated method/uri details
@@ -115,6 +121,18 @@ typedef enum NGXMGR_Response {
     NGXMGR_EXTERNAL_REDIRECT = 0x04,
 
     /*
+     * Response for any request similar to EXTERNAL_REDIRECT but also issuing
+     * a transient login token/cookie, which is returned in subsequent actions
+     * (loginToken) to tie the authentication response to the initiating
+     * browser.  Response content:
+     *     - pending login token (two byte length and character data, null
+     *       terminated, terminator not included in the length)
+     *     - the text of the redirect location, no length as the entire
+     *       remainder of the message is the location
+     */
+    NGXMGR_LOGIN_REDIRECT = 0x05,
+
+    /*
      * Common response type for manager streamed content (verbatim).  Returns
      * an HTTP 200 (ok) response code with the provided content.  Response
      * content:
@@ -123,7 +141,7 @@ typedef enum NGXMGR_Response {
      *     - associated page content, no length as the entire remainder
      *       of the message is the content
      */
-    NGXMGR_CONTENT_RESPONSE = 0x05,
+    NGXMGR_CONTENT_RESPONSE = 0x06,
 
     /*
      * Response for any request, issue an error response (mainly intended for
@@ -132,7 +150,7 @@ typedef enum NGXMGR_Response {
      *     - associated error page content, no length as the entire remainder
      *       of the message is the content
      */
-    NGXMGR_ERROR_RESPONSE = 0x06,
+    NGXMGR_ERROR_RESPONSE = 0x07,
 
     /*
      * Response for any request, issue content with an explicit HTTP status
@@ -144,12 +162,12 @@ typedef enum NGXMGR_Response {
      *     - associated content, no length as the entire remainder of the
      *       message is the content
      */
-    NGXMGR_STATUS_CONTENT_RESPONSE = 0x07,
+    NGXMGR_STATUS_CONTENT_RESPONSE = 0x08,
 
     /*
      * Internal value for parse error handling (never sent).
      */
-    NGXMGR_ERROR_UNKNOWN = 0x08
+    NGXMGR_ERROR_UNKNOWN = 0x09
 } NGXMGR_Response;
 
 #endif

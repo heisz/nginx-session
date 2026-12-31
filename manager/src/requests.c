@@ -200,6 +200,7 @@ static void processRequest(NGXModuleConnection *conn) {
     char *ptr, *action = NULL, *sessionId, *sourceIpAddr, *request, *prfName;
     int len, sessionIsValid = FALSE;
     uint8_t command, attrBuff[1024];
+    char *loginToken = NULL;
     NGXMGR_Profile *profile;
     WXBuffer sessionAttrs;
 
@@ -256,6 +257,16 @@ static void processRequest(NGXModuleConnection *conn) {
         return;
     }
 
+    /* Actions also include the pending login token (cookie) */
+    if (command == NGXMGR_SESSION_ACTION) {
+        if ((loginToken = readReqEntry(&ptr, &len)) == NULL) {
+            WXLog_Error("Protocol error, invalid login token");
+            NGXMGR_IssueErrorResponse(conn, 500, "Internal Manager Error",
+                                "Internal Error: invalid message protocol...");
+            return;
+        }
+    }
+
     if (((sourceIpAddr = readReqEntry(&ptr, &len)) == NULL) ||
             (!validSourceAddr(sourceIpAddr))) {
         WXLog_Error("Protocol error, invalid source IP address");
@@ -303,7 +314,7 @@ static void processRequest(NGXModuleConnection *conn) {
             (profile->processVerify)(profile, conn, sourceIpAddr, request);
         } else {
             (profile->processAction)(profile, conn, sourceIpAddr, request,
-                                     action, sessionId, ptr, len);
+                                     action, sessionId, loginToken, ptr, len);
         }
     }
     WXBuffer_Destroy(&sessionAttrs);

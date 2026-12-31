@@ -47,6 +47,9 @@ typedef struct {
     /* Other session management options */
     ngx_str_t cookie_flags;
 
+    /* Name of the pending login cookie, empty if not configured (unbound) */
+    ngx_str_t login_cookie_name;
+
     /* Lifespan (seconds) of locally cached valid sessions, zero to disable */
     time_t localcache;
 } ngx_http_session_loc_conf_t;
@@ -76,7 +79,13 @@ typedef struct {
 
     /* The extracted session identifier, for local caching of the response */
     ngx_str_t session_id;
+
+    /* Pending login token from the request (actions), cleared on establish */
+    ngx_str_t login_token;
 } ngx_http_session_request_ctx_t;
+
+/* Exposed validator for session identifier/token character content */
+ngx_int_t ngx_http_session_valid_id(u_char *ptr, uint16_t len);
 
 /* Exposed method to create the upstream request instance */
 ngx_int_t ngx_http_session_create_upstream(ngx_http_session_loc_conf_t *smcf,

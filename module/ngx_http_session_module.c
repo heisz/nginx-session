@@ -150,6 +150,13 @@ static ngx_command_t ngx_http_session_commands[] = {
       NGX_HTTP_LOC_CONF_OFFSET,
       0, NULL},
 
+    { ngx_string("session_login_cookie"),
+      NGX_HTTP_GLOBAL_CONF | NGX_HTTP_LIF_CONF | NGX_CONF_TAKE1,
+      ngx_conf_set_str_slot,
+      NGX_HTTP_LOC_CONF_OFFSET,
+      offsetof(ngx_http_session_loc_conf_t, login_cookie_name),
+      NULL},
+
     /* Setup/enabling of local session caching and associated shmem zone */
     { ngx_string("session_localcache"),
       NGX_HTTP_GLOBAL_CONF | NGX_HTTP_LIF_CONF | NGX_CONF_TAKE1,
@@ -321,6 +328,7 @@ static char *ngx_http_session_merge_loc_conf(ngx_conf_t *cf,
     ngx_conf_merge_value(conf->form_param_enabled, prev->form_param_enabled,
                          NGX_CONF_UNSET);
     ngx_sess_conf_merge_str(conf->cookie_flags, prev->cookie_flags);
+    ngx_sess_conf_merge_str(conf->login_cookie_name, prev->login_cookie_name);
     ngx_conf_merge_sec_value(conf->localcache, prev->localcache, 0);
 
     return NGX_CONF_OK;
@@ -935,11 +943,11 @@ static void ngx_http_session_parse_oauth(ngx_http_request_t *req,
  * @return Suitable status return based on processing.
  */
 static ngx_int_t ngx_http_session_request_handler(ngx_http_request_t *req) {
-    ngx_str_t session_id, attrs, uri, args;
-    ngx_http_session_loc_conf_t *slcf;
+    ngx_str_t session_id, login_token, attrs, uri, args;
+    ngx_int_t la, lb, lc, ld, le, lf, rc;
     ngx_http_session_request_ctx_t *ctx;
+    ngx_http_session_loc_conf_t *slcf;
     ngx_http_session_form_ctx_t *fctx;
-    ngx_int_t la, lb, lc, ld, le, rc;
     char *id_src = "n/a";
     ngx_uint_t flags;
     uint8_t *ptr;
@@ -1044,22 +1052,44 @@ static ngx_int_t ngx_http_session_request_handler(ngx_http_request_t *req) {
         }
     }
 
+    /* Actions also carry the pending login cookie for source binding */
+    ngx_str_null(&login_token);
+    if ((slcf->sess_req == NGXMGR_SESSION_ACTION) &&
+            (slcf->login_cookie_name.len != 0)) {
+        if ((ngx_http_parse_multi_header_lines(req, req->headers_in.cookie,
+                                               &(slcf->login_cookie_name),
+                                               &login_token) == NULL) ||
+                (!ngx_http_session_valid_id(login_token.data,
+                                            login_token.len))) {
+            /* Ensure any processing didn't leave an artifact */
+            login_token.len = 0;
+        }
+    }
+
     /* Create the associated context for tracking the verification request */
     ctx = ngx_pcalloc(req->pool, sizeof(ngx_http_session_request_ctx_t));
     if (ctx == NULL) return NGX_HTTP_INTERNAL_SERVER_ERROR;
     ctx->session_id = session_id;
+    ctx->login_token = login_token;
+
+    /* Configured but missing/invalid cookie is sent as '-' (never matches) */
+    if ((slcf->sess_req == NGXMGR_SESSION_ACTION) &&
+            (slcf->login_cookie_name.len != 0) && (login_token.len == 0)) {
+        ngx_str_set(&login_token, "-");
+    }
 
     /* And build the outbound verify request */
     ctx->request_length = 4 + 3 + (la = slcf->action.len) +
                               3 + (lb = slcf->profile_name.len) +
                               3 + (lc = session_id.len) +
-                              3 + (ld = req->connection->addr_text.len) +
-                              7 + (le = req->unparsed_uri.len);
-    if (slcf->sess_req != NGXMGR_SESSION_ACTION) ctx->request_length -= 3;
+                              3 + (ld = login_token.len) +
+                              3 + (le = req->connection->addr_text.len) +
+                              7 + (lf = req->unparsed_uri.len);
+    if (slcf->sess_req != NGXMGR_SESSION_ACTION) ctx->request_length -= 6;
 
     /* Element lengths are 16-bit in the protocol, don't silently truncate */
     if ((la > 0xFFFF) || (lb > 0xFFFF) || (lc > 0xFFFF) || (ld > 0xFFFF) ||
-            ((le + 4) > 0xFFFF)) {
+            (le > 0xFFFF) || ((lf + 4) > 0xFFFF)) {
         ngx_log_error(NGX_LOG_ERR, req->connection->log, 0,
                       "*** session manager: request element too long");
         return NGX_HTTP_REQUEST_URI_TOO_LARGE;
@@ -1083,13 +1113,18 @@ static ngx_int_t ngx_http_session_request_handler(ngx_http_request_t *req) {
     *((uint16_t *) ptr) = htons(lc); ptr += 2;
     ngx_memcpy(ptr, session_id.data, lc); ptr += lc;
     *(ptr++) = '\0';
-    *((uint16_t *) ptr) = htons(ld); ptr += 2;
-    ngx_memcpy(ptr, req->connection->addr_text.data, ld); ptr += ld;
+    if (slcf->sess_req == NGXMGR_SESSION_ACTION) {
+        *((uint16_t *) ptr) = htons(ld); ptr += 2;
+        ngx_memcpy(ptr, login_token.data, ld); ptr += ld;
+        *(ptr++) = '\0';
+    }
+    *((uint16_t *) ptr) = htons(le); ptr += 2;
+    ngx_memcpy(ptr, req->connection->addr_text.data, le); ptr += le;
     *(ptr++) = '\0';
-    *((uint16_t *) ptr) = htons((le + 4)); ptr += 2;
+    *((uint16_t *) ptr) = htons((lf + 4)); ptr += 2;
     ngx_memcpy(ptr, get_method_name(req->method), 3); ptr += 3;
     *(ptr++) = ' ';
-    ngx_memcpy(ptr, req->unparsed_uri.data, le); ptr += le;
+    ngx_memcpy(ptr, req->unparsed_uri.data, lf); ptr += lf;
     *(ptr++) = '\0';
 
     /* Attach to the request context */

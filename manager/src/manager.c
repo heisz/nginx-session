@@ -323,6 +323,15 @@ static int parseConfiguration(int isReload) {
         return FALSE;
     }
 
+    /* Ensure adequate session length (without breaking cookies) */
+    if ((newCfg.sessionIdLen < 22) || (newCfg.sessionIdLen > 1024)) {
+        WXLog_Error("Invalid session.idLength %zu, must be between 22 and 1024",
+                    newCfg.sessionIdLen);
+        freeConfigStrings(&newCfg);
+        WXJSON_Destroy(config);
+        return FALSE;
+    }
+
     /* Initialize the profile map on first load */
     if (GlobalData.profiles->entries == NULL) {
         if (!WXHash_InitTable(GlobalData.profiles, 64)) {

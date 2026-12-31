@@ -116,9 +116,45 @@ static ngx_int_t ngx_http_session_reinit_request(ngx_http_request_t *req) {
 /* Note, this needs to align exactly with the enumeration */
 static char *ngx_https_session_rcstr[] = {
     "response_pending", "session_invalid", "session_continue",
-    "session_establish", "external_redirect", "content_response",
-    "error_response", "status_content", "unknown"
+    "session_establish", "external_redirect", "login_redirect",
+    "content_response", "error_response", "status_content", "unknown"
 };
+
+/* Fixed attributes of the pending login cookie, cross-site for IdP POST */
+#define NGX_HTTP_SESSION_REQ_COOKIE_ATTRS \
+                     "; Path=/; HttpOnly; Secure; SameSite=None"
+#define NGX_HTTP_SESSION_REQ_COOKIE_CLEAR "; Max-Age=0"
+
+/* Add a pending login cookie set/clear header */
+static ngx_int_t ngx_http_session_req_cookie(ngx_http_request_t *req,
+                                             ngx_str_t *name,
+                                             u_char *token, uint16_t len) {
+    ngx_table_elt_t *hdr;
+    u_char *ptr;
+
+    hdr = ngx_list_push(&(req->headers_out.headers));
+    if (hdr == NULL) return NGX_ERROR;
+    hdr->hash = 1;
+    ngx_str_set(&(hdr->key), "Set-Cookie");
+    hdr->value.len = name->len + 1 + len +
+                         sizeof(NGX_HTTP_SESSION_REQ_COOKIE_ATTRS) - 1;
+    if (len == 0) {
+        hdr->value.len += sizeof(NGX_HTTP_SESSION_REQ_COOKIE_CLEAR) - 1;
+    }
+    hdr->value.data = ngx_pnalloc(req->pool, hdr->value.len);
+    if (hdr->value.data == NULL) return NGX_ERROR;
+    ptr = ngx_cpymem(hdr->value.data, name->data, name->len);
+    *(ptr++) = (u_char) '=';
+    ptr = ngx_cpymem(ptr, token, len);
+    ptr = ngx_cpymem(ptr, NGX_HTTP_SESSION_REQ_COOKIE_ATTRS,
+                     sizeof(NGX_HTTP_SESSION_REQ_COOKIE_ATTRS) - 1);
+    if (len == 0) {
+        ptr = ngx_cpymem(ptr, NGX_HTTP_SESSION_REQ_COOKIE_CLEAR,
+                         sizeof(NGX_HTTP_SESSION_REQ_COOKIE_CLEAR) - 1);
+    }
+
+    return NGX_OK;
+}
 
 /* Validator for incoming string sequences (URL and variables) */
 /* Rejects control characters (other than tab) to avoid header injection */
@@ -146,7 +182,7 @@ static ngx_int_t ngx_http_session_validate_strlist(u_char *ptr, uint32_t len,
 }
 
 /* Validate session id from manager to avoid cookie corruption */
-static ngx_int_t ngx_http_session_valid_id(u_char *ptr, uint16_t len) {
+ngx_int_t ngx_http_session_valid_id(u_char *ptr, uint16_t len) {
     u_char ch;
 
     while (len-- > 0) {
@@ -234,8 +270,8 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
     ngx_http_upstream_t *upstr = req->upstream;
     ngx_http_session_request_ctx_t *ctx =
                         ngx_http_get_module_ctx(req, ngx_http_session_module);
-    uint16_t type_len, url_len, id_len;
-    uint32_t resp_len, buff_len;
+    uint16_t type_len, url_len, id_len, tkn_len;
+    uint32_t resp_len, buff_len, offset;
     ngx_table_elt_t *sess_hdr;
     ngx_int_t cnt, completed;
     ngx_str_t attributes;
@@ -425,6 +461,16 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
             }
         }
 
+        /* Login is complete, discard the pending login cookie */
+        if ((ctx->login_token.len != 0) &&
+                (ctx->slcf->login_cookie_name.len != 0)) {
+            if (ngx_http_session_req_cookie(req,
+                                            &(ctx->slcf->login_cookie_name),
+                                            NULL, 0) != NGX_OK) {
+                return NGX_ERROR;
+            }
+        }
+
         /* Entire response is just a header set of redirect */
         upstr->headers_in.content_length_n = 0;
         upstr->headers_in.status_n = NGX_HTTP_MOVED_TEMPORARILY;
@@ -436,20 +482,47 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
         return NGX_OK;
     }
 
-    if (code == NGXMGR_EXTERNAL_REDIRECT) {
+    if ((code == NGXMGR_EXTERNAL_REDIRECT) ||
+            (code == NGXMGR_LOGIN_REDIRECT)) {
         /* Full response is required for redirect URL */
         if (buff_len < resp_len + 4) return NGX_AGAIN;
+
+        /* Login redirect leads with the pending login token for the cookie */
+        offset = 0;
+        if (code == NGXMGR_LOGIN_REDIRECT) {
+            ptr = upstr->buffer.pos + 4;
+            if ((resp_len < 3) ||
+                    ((tkn_len = ntohs(*((uint16_t *) ptr))) == 0) ||
+                    ((uint32_t) (tkn_len + 3) > resp_len) ||
+                    (ptr[tkn_len + 2] != '\0') ||
+                    (!ngx_http_session_valid_id(ptr + 2, tkn_len))) {
+                ngx_log_error(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                              "*** session manager: invalid login token");
+                return NGX_HTTP_UPSTREAM_INVALID_HEADER;
+            }
+            offset = tkn_len + 3;
+
+            /* Issue the pending login cookie, unless not configured */
+            if (ctx->slcf->login_cookie_name.len != 0) {
+                if (ngx_http_session_req_cookie(req,
+                                                &(ctx->slcf->login_cookie_name),
+                                                ptr + 2, tkn_len) != NGX_OK) {
+                    return NGX_ERROR;
+                }
+            }
+        }
 
         /* Push it to the location header */
         req->headers_out.location = ngx_list_push(&(req->headers_out.headers));
         if (req->headers_out.location == NULL) return NGX_ERROR;
         req->headers_out.location->hash = 1;
         ngx_str_set(&(req->headers_out.location->key), "Location");
-        req->headers_out.location->value.len = resp_len;
-        req->headers_out.location->value.data = ngx_palloc(req->pool, resp_len);
+        req->headers_out.location->value.len = resp_len - offset;
+        req->headers_out.location->value.data = ngx_palloc(req->pool,
+                                                           resp_len - offset);
         if (req->headers_out.location->value.data == NULL) return NGX_ERROR;
         ngx_memcpy(req->headers_out.location->value.data,
-                   upstr->buffer.pos + 4, resp_len);
+                   upstr->buffer.pos + 4 + offset, resp_len - offset);
 
         /* Entire response is just a header set of redirect */
         upstr->headers_in.content_length_n = 0;

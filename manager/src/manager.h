@@ -128,7 +128,8 @@ struct NGXMGR_Profile {
     /* Process an explicit action against the profile/session */
     void (*processAction)(NGXMGR_Profile *profile, NGXModuleConnection *conn,
                           char *sourceIpAddr, char *request, char *action,
-                          char *sessionId, char *data, int dataLen);
+                          char *sessionId, char *loginToken, char *data,
+                          int dataLen);
 
     /* Standard profile configurations trail for static initialization */
 

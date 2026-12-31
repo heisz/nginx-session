@@ -139,9 +139,9 @@ or `log_format`. An unknown name, or a request with no session reply, gives
   responses the body is streamed straight to the client.  It is not intended
   to support large content returns.
 - **Response size**: non-content responses (`CONTINUE`, `ESTABLISH`,
-  `EXTERNAL_REDIRECT`) must fit entirely in `session_buffer_size`. The
-  default is one page, typically 4k. Profiles that return many or large
-  attributes need a larger buffer.
+  `EXTERNAL_REDIRECT`, `LOGIN_REDIRECT`) must fit entirely in
+  `session_buffer_size`. The default is one page, typically 4k. Profiles that
+  return many or large attributes need a larger buffer.
 - **POST bodies for actions**: a `session_action` location forwards the
   request body to the manager. The body must be in memory, so set
   `client_body_buffer_size` at least as large as the expected POST.
@@ -192,13 +192,16 @@ place. Exceptions are noted below.
 | `0x02` | `NGXMGR_VERIFY_SESSION`   | `session_verify`   |
 | `0x03` | `NGXMGR_SESSION_ACTION`   | `session_action`   |
 
-All three use the same payload. `action` and `data` appear only for
-`SESSION_ACTION`:
+All three use the same payload. `action`, `loginToken` and `data` appear only
+for `SESSION_ACTION`:
 
 ```
 [ action       ]  string  - action name from the directive (ACTION only)
   profileName     string  - manager profile name
   sessionId       string  - extracted session id/token, empty (len 0) if none
+[ loginToken   ]  string  - pending login cookie value (ACTION only), empty
+                            if session_login_cookie is not configured, "-" if
+                            configured but the cookie is missing/invalid
   sourceIpAddr    string  - client address text (connection addr_text)
   request         string  - "<MTH> <unparsed URI incl. query>"
 [ data         ]  raw     - POST body, remainder of frame (ACTION only)
@@ -235,13 +238,14 @@ URI, makes the module return `414 Request-URI Too Large`.
 - **VALIDATE**: the manager returns only `SESSION_CONTINUE` (valid) or
   `SESSION_INVALID`. The profile is never invoked.
 - **VERIFY**: a valid session returns `SESSION_CONTINUE`. Otherwise the
-  profile decides what to send back: usually `EXTERNAL_REDIRECT` to a login
-  or SSO endpoint, `CONTENT_RESPONSE` (a login page) or `ERROR_RESPONSE`.
+  profile decides what to send back: usually `EXTERNAL_REDIRECT` or
+  `LOGIN_REDIRECT` to a login or SSO endpoint, `CONTENT_RESPONSE` (a login
+  page) or `ERROR_RESPONSE`.
 - **ACTION**: always handed to the profile's action handler with the action
-  name, the session ID and any POST data. It typically returns
-  `SESSION_ESTABLISH` after a login, `EXTERNAL_REDIRECT`, `CONTENT_RESPONSE`,
-  `STATUS_CONTENT_RESPONSE` (API/JSON results such as OAuth token responses
-  and errors) or `ERROR_RESPONSE`.
+  name, the session ID, the pending login token and any POST data. It typically
+  returns `SESSION_ESTABLISH` after a login, `EXTERNAL_REDIRECT`,
+  `CONTENT_RESPONSE`, `STATUS_CONTENT_RESPONSE` (API/JSON results such as OAuth
+  token responses and errors) or `ERROR_RESPONSE`.
 
 ### Responses (manager → module)
 
@@ -252,10 +256,11 @@ URI, makes the module return `414 Request-URI Too Large`.
 | `0x02` | `NGXMGR_SESSION_CONTINUE`  | string pairs: `sid`,*id*, name,value, ... | Internal redirect to `valid` target, set `$ngxssn_*` |
 | `0x03` | `NGXMGR_SESSION_ESTABLISH` | string *url*, then pairs as for CONTINUE  | `302` to *url*, `Set-Cookie`, set `$ngxssn_*` |
 | `0x04` | `NGXMGR_EXTERNAL_REDIRECT` | raw URL (no length, no NUL)               | `302` with `Location: <url>` |
-| `0x05` | `NGXMGR_CONTENT_RESPONSE`  | uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `200`, given `Content-Type`, body streamed |
-| `0x06` | `NGXMGR_ERROR_RESPONSE`    | uint16 HTTP status, then raw HTML body    | `<status>`, `text/html`, body streamed |
-| `0x07` | `NGXMGR_STATUS_CONTENT_RESPONSE` | uint16 HTTP status, uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `<status>`, given `Content-Type`, `Cache-Control: no-store`, body streamed |
-| `0x08` | `NGXMGR_ERROR_UNKNOWN`     | (internal parse-error marker)             | `502` (invalid upstream header) |
+| `0x05` | `NGXMGR_LOGIN_REDIRECT`    | string *token*, then raw URL (no length, no NUL) | `302` with `Location: <url>`, `Set-Cookie` pending login cookie |
+| `0x06` | `NGXMGR_CONTENT_RESPONSE`  | uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `200`, given `Content-Type`, body streamed |
+| `0x07` | `NGXMGR_ERROR_RESPONSE`    | uint16 HTTP status, then raw HTML body    | `<status>`, `text/html`, body streamed |
+| `0x08` | `NGXMGR_STATUS_CONTENT_RESPONSE` | uint16 HTTP status, uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `<status>`, given `Content-Type`, `Cache-Control: no-store`, body streamed |
+| `0x09` | `NGXMGR_ERROR_UNKNOWN`     | (internal parse-error marker)             | `502` (invalid upstream header) |
 
 Details:
 
@@ -271,7 +276,23 @@ Details:
   ```
 
   The cookie value is read at a fixed offset, so the first attribute's name
-  **must be exactly `sid`** (3 bytes).
+  **must be exactly `sid`** (3 bytes). If the request carried a pending login
+  cookie, it is also cleared (see below).
+- **LOGIN_REDIRECT** is an `EXTERNAL_REDIRECT` that also binds the eventual
+  login response to the browser that started it. The token must be non-empty
+  and use the same alphabet as session ids. If `session_login_cookie` is
+  configured, the module sends:
+
+  ```
+  Set-Cookie: <session_login_cookie>=<token>; Path=/; HttpOnly; Secure; SameSite=None
+  ```
+
+  The browser returns this cookie on the cross-site POST from the IdP, and
+  the module passes it to the manager as `loginToken` in the action. The
+  attributes are fixed, not taken from `session_cookie_flags`, because a
+  `Lax` or `Strict` cookie is not sent on a cross-site POST. Without
+  `session_login_cookie`, no cookie is set and the action sends an empty
+  `loginToken`, which tells the manager that the login is not bound.
 - **CONTENT** and **ERROR** bodies are the rest of the frame after their
   fixed fields. The body length is `payload length - 2 - type len` and
   `payload length - 2` respectively.
@@ -311,6 +332,7 @@ is specified in the configuration to include the Nginx worker process account.
 |--------------------------------------------|-------|
 | `session_cookie` *name*                    | Cookie to read, and to set on `ESTABLISH` |
 | `session_cookie_flags` *flag* ...          | Any of `httponly`, `secure`, `samesite[=none\|lax\|strict]` (bare `samesite` = `None`). Set once per context |
+| `session_login_cookie` *name*              | Pending login cookie, binds external logins to the browser (login CSRF). Independent of `session_cookie` |
 | `session_parameter` *name*                 | Query parameter holding the session ID |
 | `session_bearer` [`header`] [`query`]      | RFC 6750 bearer token / `access_token` |
 | `session_oauth` [`header`] [`query`]       | RFC 5849 `OAuth` header / `oauth_token` |
