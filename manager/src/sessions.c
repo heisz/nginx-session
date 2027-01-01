@@ -82,12 +82,18 @@ void NGXMGR_ReopenSessionLog() {
     if (prior != NULL) (void) fclose(prior);
 }
 
+/* Incremental time for writing/persisting last access time to database */
+#define SESSION_PERSIST_INTERVAL 60
+
 /* Tracking structure for active session instances */
 typedef struct NGXMGRSession {
     int userId;
     char *sessionId, *sourceIpAddr;
-    time_t established, lastAccess, expiry;
+    time_t established, lastAccess, lastPersist, expiry;
     WXBuffer attributes;
+
+    /* Chaining of expired sessions during a sweep (under lock) */
+    struct NGXMGRSession *expiryNext;
 } NGXMGRSession;
 
 /* Common cleanup method for releasing session record, must be calloc */
@@ -108,6 +114,7 @@ static int sessionsInitialized = FALSE;
 void NGXMGR_InitializeSessions() {
     NGXMGRSession *session;
     WXDBConnection *dbconn;
+    char cmdbuff[1024];
     WXDBResultSet *rs;
     int idx, cnt = 0;
     const char *val;
@@ -134,9 +141,19 @@ void NGXMGR_InitializeSessions() {
         return;
     }
 
-    if (WXDBConnection_Execute(dbconn,
-                               "DELETE FROM ngxsessionmgr.sessions "
-                               "WHERE expires < NOW()") < 0) {
+    /* Idle is from last access, falling back to established */
+    if (GlobalData.sessionIdleTime > 0) {
+        (void) sprintf(cmdbuff,
+                       "DELETE FROM ngxsessionmgr.sessions "
+                       "WHERE (expires < NOW()) OR "
+                             "(COALESCE(last_access, established) + "
+                                 "%zu * INTERVAL '1 second' < NOW())",
+                       GlobalData.sessionIdleTime);
+    } else {
+        (void) strcpy(cmdbuff, "DELETE FROM ngxsessionmgr.sessions "
+                               "WHERE expires < NOW()");
+    }
+    if (WXDBConnection_Execute(dbconn, cmdbuff) < 0) {
         WXLog_Error("Unexpected error purging historical sessions: %s",
                     WXDB_GetLastErrorMessage(dbconn));
     } else {
@@ -148,7 +165,10 @@ void NGXMGR_InitializeSessions() {
                         "SELECT user_id, session_id, source_ipaddr, "
                                "FLOOR(EXTRACT(epoch from established)), "
                                "FLOOR(EXTRACT(epoch from expires)), "
-                               "attributes FROM ngxsessionmgr.sessions");
+                               "attributes, "
+                               "FLOOR(EXTRACT(epoch from "
+                                   "COALESCE(last_access, established))) "
+                        "FROM ngxsessionmgr.sessions");
     if (rs == NULL) {
         WXLog_Error("Unexpected error reading existing sessions: %s",
                     WXDB_GetLastErrorMessage(dbconn));
@@ -178,7 +198,8 @@ void NGXMGR_InitializeSessions() {
             (void) strcpy(session->sourceIpAddr, val);
 
             session->established = atoll(WXDBResultSet_ColumnData(rs, 3));
-            session->lastAccess = time((time_t *) NULL);
+            session->lastAccess = session->lastPersist =
+                       atoll(WXDBResultSet_ColumnData(rs, 6));
             session->expiry = atoll(WXDBResultSet_ColumnData(rs, 4));
 
             val = WXDBResultSet_ColumnData(rs, 5);
@@ -297,11 +318,41 @@ static void flushSessionRecord(void *arg) {
     return;
 }
 
+/* Fiber method to persist the session last access time */
+static void touchSessionRecord(void *arg) {
+    char *sessionId = (char *) arg;
+    WXDBConnection *dbconn;
+    WXDBStatement *stmt;
+
+    dbconn = NGXMGR_ObtainDBConnection();
+    if (dbconn == NULL) {
+        WXLog_Error("Failed to obtain connection to refresh session");
+    } else {
+        stmt = WXDBConnection_Prepare(dbconn,
+                                      "UPDATE ngxsessionmgr.sessions "
+                                      "SET last_access = NOW() "
+                                      "WHERE session_id = ?");
+        if ((stmt == NULL) ||
+                (WXDBStatement_BindString(stmt, 0, sessionId) != WXDRC_OK) ||
+                (WXDBStatement_Execute(stmt) != WXDRC_OK)) {
+            WXLog_Error("Unexpected error refreshing session record: %s",
+                        WXDB_GetLastErrorMessage((stmt != NULL) ?
+                                            (void *) stmt : (void *) dbconn));
+        }
+        if (stmt != NULL) WXDBStatement_Close(stmt);
+
+        NGXMGR_ReturnDBConnection(dbconn);
+    }
+
+    WXFree(sessionId);
+}
+
 /* Validate the indicated session, taking lifespan and source IP into account */
 int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
                            int profileIPLocked, WXBuffer *attrs) {
     time_t currentTm = time((time_t *) NULL);
     NGXMGRSession *session = NULL;
+    char *touchSessionId = NULL;
     int sessionIsValid = FALSE;
 
     /* No session provided, never match (even if an empty id exists) */
@@ -319,7 +370,7 @@ int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
             sessionIsValid = FALSE;
         } else if ((GlobalData.sessionIdleTime > 0) &&
                        ((currentTm - session->lastAccess) >
-                                           GlobalData.sessionIdleTime)) {
+                                         (time_t) GlobalData.sessionIdleTime)) {
             /* Idle timeout */
             NGXMGR_SessionLog("[%.8s...:%s] idle session timeout",
                               sessionId, sourceIpAddr);
@@ -348,6 +399,14 @@ int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
 
         /* Update last access time (presuming validate is bound to that) */
         session->lastAccess = currentTm;
+
+        /* Periodically push the access time out for restart/idle tracking */
+        if ((GlobalData.dbConnPool != NULL) && (session->userId >= 0) &&
+                ((currentTm - session->lastPersist) >=
+                                          SESSION_PERSIST_INTERVAL)) {
+            touchSessionId = (char *) WXStrDup(session->sessionId);
+            if (touchSessionId != NULL) session->lastPersist = currentTm;
+        }
     } else if (session != NULL) {
         /* Remove the entry under lock if defined but invalid */
         (void) WXHash_RemoveEntry(&sessions, sessionId, NULL, NULL,
@@ -368,8 +427,84 @@ int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
             }
         }
     }
+    if (touchSessionId != NULL) {
+        if (GMPS_Start(touchSessionRecord, touchSessionId) == NULL) {
+            WXLog_Error("Failed to issue fiber for session refresh");
+            WXFree(touchSessionId);
+        }
+    }
 
     return sessionIsValid;
+}
+
+/* Context and callback for collecting the expired session list */
+typedef struct {
+    time_t currentTm;
+    NGXMGRSession *expired;
+} ExpiryContext;
+
+static int expiryScanner(WXHashTable *table, void *key, void *object,
+                         void *userData) {
+    NGXMGRSession *session = (NGXMGRSession *) object;
+    ExpiryContext *ctx = (ExpiryContext *) userData;
+
+    if ((ctx->currentTm > session->expiry) ||
+            ((GlobalData.sessionIdleTime > 0) &&
+                 ((ctx->currentTm - session->lastAccess) >
+                                        (time_t) GlobalData.sessionIdleTime))) {
+        session->expiryNext = ctx->expired;
+        ctx->expired = session;
+    }
+
+    return 0;
+}
+
+/**
+ * Fiber method to sweep the sessions table and clean up sessions that are
+ * expired or have idle timeout.
+ */
+void NGXMGR_ExpireSessions() {
+    NGXMGRSession *session, *next;
+    ExpiryContext ctx;
+    int cnt = 0;
+
+    ctx.currentTm = time((time_t *) NULL);
+    ctx.expired = NULL;
+
+    /* Under lock, just collect and delist the expired sessions */
+    (void) WXThread_MutexLock(&sessionsLock);
+    if (sessions.entries != NULL) {
+        (void) WXHash_Scan(&sessions, expiryScanner, &ctx);
+    }
+    session = ctx.expired;
+    while (session != NULL) {
+        (void) WXHash_RemoveEntry(&sessions, session->sessionId, NULL, NULL,
+                                  WXHash_StrHashFn, WXHash_StrEqualsFn);
+        session = session->expiryNext;
+    }
+    (void) WXThread_MutexUnlock(&sessionsLock);
+
+    /* And now destroy the session database records/instances */
+    session = ctx.expired;
+    while (session != NULL) {
+        next = session->expiryNext;
+        cnt++;
+        if (ctx.currentTm > session->expiry) {
+            NGXMGR_SessionLog("[%.8s...:%s] session expired (sweep)",
+                              session->sessionId, session->sourceIpAddr);
+        } else {
+            NGXMGR_SessionLog("[%.8s...:%s] idle session timeout (sweep)",
+                              session->sessionId, session->sourceIpAddr);
+        }
+        if (GlobalData.dbConnPool == NULL) {
+            _destroySession(session);
+        } else if (GMPS_Start(flushSessionRecord, session) == NULL) {
+            WXLog_Error("Failed to issue fiber for session flush");
+            _destroySession(session);
+        }
+        session = next;
+    }
+    if (cnt != 0) WXLog_Info("Swept %d expired/idle sessions", cnt);
 }
 
 /* Scanning encoder for the session attributes */
@@ -418,7 +553,8 @@ void NGXMGR_AllocateNewSession(int userId, char *sourceIpAddr, time_t expiry,
     session->sourceIpAddr = (char *) WXMalloc(strlen(sourceIpAddr) + 1);
     if (session->sourceIpAddr == NULL) goto memfail;
     (void) strcpy(session->sourceIpAddr, sourceIpAddr);
-    session->established = session->lastAccess = time((time_t *) NULL);
+    session->established = session->lastAccess = session->lastPersist =
+                                                      time((time_t *) NULL);
     if (GlobalData.sessionLifespan >= 0) {
         session->expiry = session->established + GlobalData.sessionLifespan;
     } else {
@@ -459,11 +595,12 @@ void NGXMGR_AllocateNewSession(int userId, char *sourceIpAddr, time_t expiry,
             stmt = WXDBConnection_Prepare(dbconn,
                                 "INSERT INTO ngxsessionmgr.sessions ("
                                     "user_id, session_id, source_ipaddr, "
-                                    "established, expires, attributes) "
+                                    "established, expires, attributes, "
+                                    "last_access) "
                                 "VALUES (?, ?, ?, NOW(), "
                                          "NOW() + CAST(? AS INTEGER) * "
                                              "INTERVAL '1 second', "
-                                         "DECODE(?, 'hex'))");
+                                         "DECODE(?, 'hex'), NOW())");
             if ((stmt == NULL) ||
                     (WXDBStatement_BindInt(stmt, 0, userId) != WXDRC_OK) ||
                     (WXDBStatement_BindString(stmt, 1,

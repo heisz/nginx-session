@@ -37,11 +37,12 @@ CREATE TABLE ngxsessionmgr.users (
 -- Active user sessions, for reconstruction and/or external reference
 CREATE TABLE ngxsessionmgr.sessions (
      user_id INTEGER NOT NULL,
-     session_id VARCHAR(255) NOT NULL,
+     session_id VARCHAR NOT NULL,
      source_ipaddr VARCHAR(255) NOT NULL,
      established TIMESTAMPTZ NOT NULL,
      expires TIMESTAMPTZ NOT NULL,
      attributes BYTEA NOT NULL,
+     last_access TIMESTAMPTZ,
 
      FOREIGN KEY(user_id) REFERENCES ngxsessionmgr.users(user_id)
      -- session_id is only guaranteed unique within running instance...
@@ -50,7 +51,7 @@ CREATE TABLE ngxsessionmgr.sessions (
 -- Session access/audit history, time series on session create or IP change
 CREATE TABLE ngxsessionmgr.access (
      user_id INTEGER NOT NULL,
-     session_id VARCHAR(255) NOT NULL,
+     session_id VARCHAR NOT NULL,
      source_ipaddr VARCHAR(255) NOT NULL,
      accessed TIMESTAMPTZ NOT NULL,
 
