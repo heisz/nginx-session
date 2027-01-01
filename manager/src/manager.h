@@ -170,6 +170,8 @@ typedef struct WXMLLinkedElement {
 /* Batches of methods for managing sessions (finally!) */
 void NGXMGR_InitializeSessions();
 char *NGXMGR_GenerateSessionId(int idlen);
+char *NGXMGR_DeriveLoginToken(const uint8_t *key, int keyLen,
+                              const char *data, int idlen);
 int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
                            int profileIPLocked, WXBuffer *attrs);
 

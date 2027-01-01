@@ -196,7 +196,7 @@ order and *do not mix* with flags from higher contexts (to allow overrides).
 Enables the pending login cookie of the given _name_, which binds a login
 through an external identity provider (such as SAML) to the browser that
 started it.  When a profile redirects the browser to the provider, the module
-sets this cookie to a random token held by the manager, and the login response
+sets this cookie to a token derived from the login request, and the response
 from the provider is only accepted if it arrives with the matching cookie.
 This prevents an attacker from logging a victim's browser into the attacker's
 account (login CSRF), so it should be defined wherever external logins are

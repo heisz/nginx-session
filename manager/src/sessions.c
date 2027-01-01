@@ -10,6 +10,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <openssl/rand.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include "manager.h"
 #include "hash.h"
 #include "thread.h"
@@ -283,6 +285,64 @@ char *NGXMGR_GenerateSessionId(int idlen) {
     retval[idlen] = '\0';
 
     return retval;
+}
+
+/**
+ * Based on the request id, generate a deterministic token in a form similar
+ * to above that can be used to verify the integrity of a negotiated login.
+ *
+ * @param key The (secret) key for the hash.
+ * @param keyLen The number of bytes in the key.
+ * @param data The (text/id) data to derive the identifier from.
+ * @param idlen The length of the identifier to generate.
+ * @return The allocated identifier or NULL on memory/hash failure.
+ */
+char *NGXMGR_DeriveLoginToken(const uint8_t *key, int keyLen,
+                              const char *data, int idlen) {
+    uint8_t block[EVP_MAX_MD_SIZE];
+    size_t dlen = strlen(data);
+    uint8_t *input, *retval;
+    unsigned int blen;
+    uint32_t ctr = 0;
+    int idx = 0, idy;
+
+    input = (uint8_t *) WXMalloc(dlen + 4);
+    if (input == NULL) return NULL;
+    (void) memcpy(input + 4, data, dlen);
+    retval = (uint8_t *) WXMalloc(idlen + 1);
+    if (retval == NULL) {
+        WXFree(input);
+        return NULL;
+    }
+
+    /* Lead with a counter, never 'S' like the request id hash (same key) */
+    while (idx < idlen) {
+        input[0] = (ctr >> 24) & 0xFF;
+        input[1] = (ctr >> 16) & 0xFF;
+        input[2] = (ctr >> 8) & 0xFF;
+        input[3] = ctr & 0xFF;
+        ctr++;
+        if (HMAC(EVP_sha256(), key, keyLen, input, dlen + 4,
+                 block, &blen) == NULL) {
+            WXLog_Error("Unable to compute keyed hash for derived id");
+            WXFree(retval);
+            WXFree(input);
+            return NULL;
+        }
+
+        /* Same encoding (and leading letter) as the random version */
+        for (idy = 0; (idy < blen) && (idx < idlen); idy++) {
+            if (idx == 0) {
+                retval[idx++] = encbytes[block[idy] % 52];
+            } else {
+                retval[idx++] = encbytes[block[idy] & 0x3F];
+            }
+        }
+    }
+    retval[idlen] = '\0';
+    WXFree(input);
+
+    return (char *) retval;
 }
 
 /* Fiber method to flush underlying database record */

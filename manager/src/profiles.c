@@ -10,6 +10,8 @@
 #include <ctype.h>
 #include <openssl/evp.h>
 #include <openssl/crypto.h>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 #include <openssl/buffer.h>
 #include <openssl/x509.h>
 #include <openssl/pem.h>
@@ -132,6 +134,16 @@ static int parseFormEncoded(WXHashTable *table, char *data, int len) {
     return TRUE;
 }
 
+/* Utility to generate lowercase hex for all of these ids/hashes below */
+static void encodeHex(char *dst, const uint8_t *src, int len) {
+    static char hex[] = "0123456789abcdef";
+
+    while (len-- > 0) {
+        *(dst++) = hex[(*src >> 4) & 0x0F];
+        *(dst++) = hex[*(src++) & 0x0F];
+    }
+}
+
 /****** Standard/Common Profile Elements ******/
 
 static WXJSONBindDefn stdBindings[] = {
@@ -224,6 +236,15 @@ static void StdSessionEstablishHandler(NGXModuleConnection *conn,
 
 /****** SAML authentication ******/
 
+/* Elements of the request identifier (in bytes, hex encoded as text) */
+#define SAML_REQ_KEY_LEN 32
+#define SAML_REQ_NONCE_LEN 20
+#define SAML_REQ_TIME_LEN 8
+#define SAML_REQ_MAC_LEN 16
+#define SAML_REQ_TIME_OFS (1 + 2 * SAML_REQ_NONCE_LEN)
+#define SAML_REQ_MAC_OFS (SAML_REQ_TIME_OFS + 2 * SAML_REQ_TIME_LEN)
+#define SAML_REQ_ID_LEN (SAML_REQ_MAC_OFS + 2 * SAML_REQ_MAC_LEN)
+
 /**
  * Core structure for definition of SAML profile instance and associated
  * configuration details.
@@ -249,62 +270,57 @@ typedef struct {
     int debugReqResp;
     int insecureNoSignature;
 
-    /* Limits on tracking of pending authentication requests */
-    int maxPendingRequests;
-    int maxPendingPerOrigin;
-
     /* Derived elements from configuration */
     X509 *idpCertificate;
     WXJSONValue *attributes;
     WXDictionary attrMap;
 
-    /* Pending request tracking, shared across fibers (watch lock/yield) */
-    WXHashTable reqSessions;
+    /* Random (per-instance) key for the request identifiers */
+    uint8_t reqKey[SAML_REQ_KEY_LEN];
 
-    /* Tracking based on origin and time-order, for limit management */
-    WXHashTable reqOrigins;
-    struct SAMLReqSession *reqHead, *reqTail;
+    /* Completed requests until expiry (replay), shared (watch lock/yield) */
+    WXHashTable reqActive;
+    struct SAMLActiveReq *activeHead, *activeTail;
+
+    /* Bounded (oldest discarded) store of long destinations, same lock */
+    WXHashTable reqDests;
+    struct SAMLReqDest *destHead, *destTail;
+    size_t destSize;
+    time_t destWarnTime;
     WXThread_Mutex reqLock;
 } SAMLProfile;
 
 /* Pending/incomplete authentication requests timeout (seconds) */
 #define SAML_REQUEST_LIFESPAN 900
 
-/* Default limits for pending requests, overall and for each source address */
-#define SAML_DFLT_MAX_PENDING 10000
-#define SAML_DFLT_MAX_PENDING_ORIGIN 32
-
 /* Restrict destination length to avoid protocol overflow */
 #define SAML_MAX_DEST_URL 8192
 
+/* Longer destinations exceed the RelayState limit (bindings 3.4.3/3.5.3) */
+#define SAML_MAX_RELAY_STATE 80
+
+/* Total memory limit for the store of long destinations (TODO -conf?) */
+#define SAML_DEST_STORE_LIMIT (4 * 1024 * 1024)
+
 /**
- * Tracking structure for original SAML session request, for response
- * validation (replay) and destination tracking.
- *
- * NOTE (here for lack of anywhere else): the SAML protocol supports
- * the RelayState parameter, which the implementation could use to track
- * the origin of the SAML request.  But to prevent replay attacks, the
- * manager needs to track the details of the original session request, so
- * we store it here.  A future extension could be a configurable set of
- * RelayState mappings for IdP originated sessions...
+ * To prevent DOS, pending requests live in the SAML request identifier (id)
+ * and the destination URL lives in either the RelayState (up to 80 char) or in
+ * a bounded rolling in-memory list.  In the event of a DOS, all that is lost
+ * is deep-linking through the stored relay state and only if long.  Only
+ * active login requests are stored to handle expiration and avoid duplicates.
  */
-typedef struct SAMLReqSession {
-    char *reqSessionId, *destURL;
-    time_t start;
+typedef struct SAMLActiveReq {
+    char *reqId;
+    time_t expiry;
+    struct SAMLActiveReq *nextReq;
+} SAMLActiveReq;
 
-    /* Pending login cookie value, response must come from the same browser */
-    char *loginToken;
-
-    /* Tracking references for the time-ordered list and source counter */
-    struct SAMLReqSession *prev, *next;
-    struct SAMLReqOrigin *origin;
-} SAMLReqSession;
-
-/* IP source request counter, not single instance because of possible NAT */
-typedef struct SAMLReqOrigin {
-    char *sourceIpAddr;
-    int count;
-} SAMLReqOrigin;
+typedef struct SAMLReqDest {
+    char *reqId, *destURL;
+    size_t size;
+    time_t expiry;
+    struct SAMLReqDest *prevReq, *nextReq;
+} SAMLReqDest;
 
 /**
  * Configuration binding definitions to parse the above.
@@ -339,11 +355,7 @@ static WXJSONBindDefn samlBindings[] = {
     { "debugReqResp", WXJSONBIND_BOOLEAN,
       offsetof(SAMLProfile, debugReqResp), FALSE },
     { "insecureNoSignature", WXJSONBIND_BOOLEAN,
-      offsetof(SAMLProfile, insecureNoSignature), FALSE },
-    { "maxPendingRequests", WXJSONBIND_INT,
-      offsetof(SAMLProfile, maxPendingRequests), FALSE },
-    { "maxPendingPerOrigin", WXJSONBIND_INT,
-      offsetof(SAMLProfile, maxPendingPerOrigin), FALSE }
+      offsetof(SAMLProfile, insecureNoSignature), FALSE }
 };
 
 #define SAML_CFG_COUNT (sizeof(samlBindings) / sizeof(WXJSONBindDefn))
@@ -468,145 +480,273 @@ static char *safeDestURL(char *uri) {
     return retval;
 }
 
-/* Clean up for a session request, releases all data including record */
-static void freeReqSession(SAMLReqSession *reqSession) {
-    if (reqSession->loginToken != NULL) WXFree(reqSession->loginToken);
-    if (reqSession->destURL != NULL) WXFree(reqSession->destURL);
-    WXFree(reqSession->reqSessionId);
-    WXFree(reqSession);
-}
+/* Generate keyed hash of the request identifier elements and destination */
+static int reqIdMac(SAMLProfile *profile, const char *reqId,
+                    const char *destURL, uint8_t *mac) {
+    size_t dlen = (destURL == NULL) ? 0 : strlen(destURL);
+    unsigned int mlen;
+    uint8_t *input;
 
-/* Remove a pending request from all tracking, must be under request lock */
-static void removeReqSession(SAMLProfile *profile,
-                             SAMLReqSession *reqSession) {
-    SAMLReqOrigin *origin = reqSession->origin;
+    /* Terminator separates the (fixed length) id and the destination */
+    input = (uint8_t *) WXMalloc(SAML_REQ_MAC_OFS + 1 + dlen);
+    if (input == NULL) return FALSE;
+    (void) memcpy(input, reqId, SAML_REQ_MAC_OFS);
+    input[SAML_REQ_MAC_OFS] = '\0';
+    if (dlen != 0) (void) memcpy(input + SAML_REQ_MAC_OFS + 1, destURL, dlen);
 
-    /* Purge the session from the main hash */
-    (void) WXHash_RemoveEntry(&(profile->reqSessions),
-                              reqSession->reqSessionId, NULL, NULL,
-                              WXHash_StrHashFn, WXHash_StrEqualsFn);
-
-    /* And the time-ordered chain */
-    if (reqSession->prev != NULL) {
-        reqSession->prev->next = reqSession->next;
-    } else {
-        profile->reqHead = reqSession->next;
-    }
-    if (reqSession->next != NULL) {
-        reqSession->next->prev = reqSession->prev;
-    } else {
-        profile->reqTail = reqSession->prev;
-    }
-    reqSession->prev = reqSession->next = NULL;
-
-    /* Decrement the source IP counter, purge record if zero'd */
-    reqSession->origin = NULL;
-    if ((origin != NULL) && (--(origin->count) <= 0)) {
-        (void) WXHash_RemoveEntry(&(profile->reqOrigins),
-                                  origin->sourceIpAddr, NULL, NULL,
-                                  WXHash_StrHashFn, WXHash_StrEqualsFn);
-        WXFree(origin->sourceIpAddr);
-        WXFree(origin);
-    }
-}
-
-/* Discard expired pending requests, must be called under the request lock */
-static void expireReqSessions(SAMLProfile *profile) {
-    time_t now = time((time_t *) NULL);
-    SAMLReqSession *reqSession;
-
-    /* So much easier with an ordered list, just scan the leading entries */
-    while ((reqSession = profile->reqHead) != NULL) {
-        if ((now - reqSession->start) <= SAML_REQUEST_LIFESPAN) break;
-        removeReqSession(profile, reqSession);
-        freeReqSession(reqSession);
-    }
-}
-
-/*
- * Record a new pending request, discarding the oldest requests if either
- * the overall or the per-source limits are exceeded.  Must be called under
- * the request lock.  Returns FALSE on memory failure (request discarded).
- */
-static int trackReqSession(SAMLProfile *profile, SAMLReqSession *reqSession,
-                           char *sourceIpAddr) {
-    SAMLReqSession *scan, *evict;
-    SAMLReqOrigin *origin;
-
-    /* Clean up old sessions first to make room if needed */
-    expireReqSessions(profile);
-
-    /* Retrieve or inject record for the source IP address */
-    origin = (SAMLReqOrigin *) WXHash_GetEntry(&(profile->reqOrigins),
-                                               sourceIpAddr, WXHash_StrHashFn,
-                                               WXHash_StrEqualsFn);
-    if (origin == NULL) {
-        origin = (SAMLReqOrigin *) WXMalloc(sizeof(SAMLReqOrigin));
-        if (origin == NULL) return FALSE;
-        origin->sourceIpAddr = (char *) WXStrDup(sourceIpAddr);
-        if (origin->sourceIpAddr == NULL) {
-            WXFree(origin);
-            return FALSE;
-        }
-        origin->count = 0;
-        if (!WXHash_PutEntry(&(profile->reqOrigins), origin->sourceIpAddr,
-                             origin, NULL, NULL, WXHash_StrHashFn,
-                             WXHash_StrEqualsFn)) {
-            WXFree(origin->sourceIpAddr);
-            WXFree(origin);
-            return FALSE;
-        }
-    }
-
-    /* Count the new source immediately, so that unwinds below don't delete */
-    origin->count++;
-
-    /* Discard oldest overflowing sessions from this source */
-    scan = profile->reqHead;
-    while ((origin->count > profile->maxPendingPerOrigin) && (scan != NULL)) {
-        evict = scan;
-        scan = scan->next;
-        if (evict->origin != origin) continue;
-        WXLog_Debug("Pending request limit for %s, discarding oldest",
-                    sourceIpAddr);
-        removeReqSession(profile, evict);
-        freeReqSession(evict);
-    }
-
-    /* Same idea for the total request limit */
-    while ((profile->reqSessions.entryCount >=
-                         (uint32_t) profile->maxPendingRequests) &&
-               (profile->reqHead != NULL)) {
-        WXLog_Debug("Pending request limit reached, discarding oldest");
-        evict = profile->reqHead;
-        removeReqSession(profile, evict);
-        freeReqSession(evict);
-    }
-
-    /* All set, record the new request in the tracking elements */
-    if (!WXHash_PutEntry(&(profile->reqSessions), reqSession->reqSessionId,
-                         reqSession, NULL, NULL, WXHash_StrHashFn,
-                         WXHash_StrEqualsFn)) {
-        if (--(origin->count) <= 0) {
-            (void) WXHash_RemoveEntry(&(profile->reqOrigins),
-                                      origin->sourceIpAddr, NULL, NULL,
-                                      WXHash_StrHashFn, WXHash_StrEqualsFn);
-            WXFree(origin->sourceIpAddr);
-            WXFree(origin);
-        }
+    /* Hash net result into the provided MAC buffer */
+    if (HMAC(EVP_sha256(), profile->reqKey, SAML_REQ_KEY_LEN, input,
+             SAML_REQ_MAC_OFS + 1 + dlen, mac, &mlen) == NULL) {
+        WXLog_Error("Unable to compute keyed hash for request id");
+        WXFree(input);
         return FALSE;
     }
-    reqSession->origin = origin;
-    reqSession->next = NULL;
-    reqSession->prev = profile->reqTail;
-    if (profile->reqTail != NULL) {
-        profile->reqTail->next = reqSession;
-    } else {
-        profile->reqHead = reqSession;
-    }
-    profile->reqTail = reqSession;
+    WXFree(input);
 
     return TRUE;
+}
+
+/* Generate the verifiable SAML request identifier */
+static char *generateReqId(SAMLProfile *profile, const char *destURL) {
+    uint8_t nonce[SAML_REQ_NONCE_LEN], mac[EVP_MAX_MD_SIZE];
+    uint64_t expiry;
+    char *retval;
+
+    /* Nonce alone meets the SAML core 1.3.4 collision requirement */
+    if (RAND_bytes(nonce, sizeof(nonce)) != 1) {
+        WXLog_Error("Unable to obtain secure random data for request id");
+        return NULL;
+    }
+    retval = (char *) WXMalloc(SAML_REQ_ID_LEN + 1);
+    if (retval == NULL) return NULL;
+
+    /* Mix of nonce, timestamp and hash of both with destination */
+    retval[0] = 'S';
+    encodeHex(retval + 1, nonce, SAML_REQ_NONCE_LEN);
+    expiry = (uint64_t) time((time_t *) NULL) + SAML_REQUEST_LIFESPAN;
+    (void) sprintf(retval + SAML_REQ_TIME_OFS, "%016llx",
+                   (unsigned long long) expiry);
+    if (!reqIdMac(profile, retval, destURL, mac)) {
+        WXFree(retval);
+        return NULL;
+    }
+    encodeHex(retval + SAML_REQ_MAC_OFS, mac, SAML_REQ_MAC_LEN);
+    retval[SAML_REQ_ID_LEN] = '\0';
+
+    return retval;
+}
+
+/* Validate response request id/destination, returning FALSE if invalid */
+static int validateReqId(SAMLProfile *profile, const char *reqId,
+                         const char *destURL, time_t *expiry) {
+    char macHex[2 * SAML_REQ_MAC_LEN], tmHex[2 * SAML_REQ_TIME_LEN + 1];
+    uint8_t mac[EVP_MAX_MD_SIZE];
+    int idx;
+
+    if ((strlen(reqId) != SAML_REQ_ID_LEN) || (reqId[0] != 'S')) {
+        WXLog_Warn("Unsolicited Assertion (unrecognized request), skipping");
+        return FALSE;
+    }
+    for (idx = 1; idx < SAML_REQ_ID_LEN; idx++) {
+        if (((reqId[idx] < '0') || (reqId[idx] > '9')) &&
+                ((reqId[idx] < 'a') || (reqId[idx] > 'f'))) {
+            WXLog_Warn("Unsolicited Assertion (unrecognized request), "
+                       "skipping");
+            return FALSE;
+        }
+    }
+
+    if (!reqIdMac(profile, reqId, destURL, mac)) return FALSE;
+    encodeHex(macHex, mac, SAML_REQ_MAC_LEN);
+    if (CRYPTO_memcmp(macHex, reqId + SAML_REQ_MAC_OFS,
+                      sizeof(macHex)) != 0) {
+        WXLog_Warn("Unsolicited or altered Assertion request, skipping");
+        return FALSE;
+    }
+
+    (void) memcpy(tmHex, reqId + SAML_REQ_TIME_OFS, 2 * SAML_REQ_TIME_LEN);
+    tmHex[2 * SAML_REQ_TIME_LEN] = '\0';
+    *expiry = (time_t) strtoull(tmHex, NULL, 16);
+    if (time((time_t *) NULL) > *expiry) {
+        WXLog_Warn("Assertion for expired request, skipping");
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+/* Check the pending login cookie value against the one derived for the id */
+static int checkLoginToken(SAMLProfile *profile, const char *reqId,
+                           const char *loginToken) {
+    char *expected;
+    int retval;
+
+    expected = NGXMGR_DeriveLoginToken(profile->reqKey, SAML_REQ_KEY_LEN,
+                                       reqId, GlobalData.sessionIdLen);
+    if (expected == NULL) return FALSE;
+    retval = ((strlen(loginToken) == strlen(expected)) &&
+                  (CRYPTO_memcmp(loginToken, expected,
+                                 strlen(expected)) == 0));
+    WXFree(expected);
+
+    return retval;
+}
+
+/* Record an active login instance, returns FALSE on replay or memfail */
+static int markReqActive(SAMLProfile *profile, const char *reqId,
+                         time_t expiry) {
+    time_t now = time((time_t *) NULL);
+    SAMLActiveReq *active;
+
+    (void) WXThread_MutexLock(&(profile->reqLock));
+
+    /* Not quite exact, some expired entries could be left until later */
+    while (((active = profile->activeHead) != NULL) && (active->expiry < now)) {
+        (void) WXHash_RemoveEntry(&(profile->reqActive), active->reqId,
+                                  NULL, NULL, WXHash_StrHashFn,
+                                  WXHash_StrEqualsFn);
+        profile->activeHead = active->nextReq;
+        if (profile->activeHead == NULL) profile->activeTail = NULL;
+        WXFree(active->reqId);
+        WXFree(active);
+    }
+
+    /* Check for replay attack */
+    if (WXHash_GetEntry(&(profile->reqActive), (void *) reqId,
+                        WXHash_StrHashFn, WXHash_StrEqualsFn) != NULL) {
+        (void) WXThread_MutexUnlock(&(profile->reqLock));
+        WXLog_Warn("Replay Assertion (request already completed), skipping");
+        return FALSE;
+    }
+
+    /* Build the tracking record and install in map/active list */
+    active = (SAMLActiveReq *) WXMalloc(sizeof(SAMLActiveReq));
+    if (active == NULL) {
+        (void) WXThread_MutexUnlock(&(profile->reqLock));
+        WXLog_Error("Memory failure recording completed request");
+        return FALSE;
+    }
+    active->reqId = (char *) WXStrDup(reqId);
+    active->expiry = expiry;
+    active->nextReq = NULL;
+    if ((active->reqId == NULL) ||
+            (!WXHash_PutEntry(&(profile->reqActive), active->reqId, active,
+                              NULL, NULL, WXHash_StrHashFn,
+                              WXHash_StrEqualsFn))) {
+        (void) WXThread_MutexUnlock(&(profile->reqLock));
+        if (active->reqId != NULL) WXFree(active->reqId);
+        WXFree(active);
+        WXLog_Error("Memory failure recording completed request");
+        return FALSE;
+    }
+    if (profile->activeTail != NULL) {
+        profile->activeTail->nextReq = active;
+    } else {
+        profile->activeHead = active;
+    }
+    profile->activeTail = active;
+    (void) WXThread_MutexUnlock(&(profile->reqLock));
+
+    return TRUE;
+}
+
+/* Remove and release a long destination record, must be under lock */
+static void freeReqDest(SAMLProfile *profile, SAMLReqDest *dest) {
+    (void) WXHash_RemoveEntry(&(profile->reqDests), dest->reqId,
+                              NULL, NULL, WXHash_StrHashFn,
+                              WXHash_StrEqualsFn);
+    if (dest->prevReq != NULL) {
+        dest->prevReq->nextReq = dest->nextReq;
+    } else {
+        profile->destHead = dest->nextReq;
+    }
+    if (dest->nextReq != NULL) {
+        dest->nextReq->prevReq = dest->prevReq;
+    } else {
+        profile->destTail = dest->prevReq;
+    }
+    profile->destSize -= dest->size;
+    if (dest->destURL != NULL) WXFree(dest->destURL);
+    WXFree(dest->reqId);
+    WXFree(dest);
+}
+
+/* Store a long destination entry, within size limit */
+static int storeReqDest(SAMLProfile *profile, const char *reqId,
+                        char *destURL) {
+    time_t now = time((time_t *) NULL);
+    SAMLReqDest *dest;
+    size_t size;
+
+    /* Build the tracking/lookup record */
+    size = sizeof(SAMLReqDest) + strlen(reqId) + strlen(destURL) + 2;
+    dest = (SAMLReqDest *) WXMalloc(sizeof(SAMLReqDest));
+    if (dest == NULL) return FALSE;
+    dest->reqId = (char *) WXStrDup(reqId);
+    if (dest->reqId == NULL) {
+        WXFree(dest);
+        return FALSE;
+    }
+    dest->destURL = destURL;
+    dest->size = size;
+    dest->expiry = now + SAML_REQUEST_LIFESPAN;
+    dest->nextReq = NULL;
+
+    /* Oversize, purge leading entries (oldest records) */
+    (void) WXThread_MutexLock(&(profile->reqLock));
+    while ((profile->destHead != NULL) &&
+               ((profile->destHead->expiry < now) ||
+                    (profile->destSize + size > SAML_DEST_STORE_LIMIT))) {
+        /* Warn about overflow, but not too much */
+        if ((profile->destHead->expiry >= now) &&
+                (now - profile->destWarnTime >= 60)) {
+            profile->destWarnTime = now;
+            WXLog_Warn("Long destination store full, discarding oldest");
+        }
+        freeReqDest(profile, profile->destHead);
+    }
+
+    /* Store in the tracking hash and time-ordered list */
+    if (!WXHash_PutEntry(&(profile->reqDests), dest->reqId, dest,
+                         NULL, NULL, WXHash_StrHashFn, WXHash_StrEqualsFn)) {
+        (void) WXThread_MutexUnlock(&(profile->reqLock));
+        WXFree(dest->reqId);
+        WXFree(dest);
+        return FALSE;
+    }
+    dest->prevReq = profile->destTail;
+    if (profile->destTail != NULL) {
+        profile->destTail->nextReq = dest;
+    } else {
+        profile->destHead = dest;
+    }
+    profile->destTail = dest;
+    profile->destSize += size;
+    (void) WXThread_MutexUnlock(&(profile->reqLock));
+
+    return TRUE;
+}
+
+/* Retrieve (and remove) a long destination, NULL if discarded or expired */
+static char *grabReqDest(SAMLProfile *profile, const char *reqId) {
+    time_t now = time((time_t *) NULL);
+    char *retval = NULL;
+    SAMLReqDest *dest;
+
+    (void) WXThread_MutexLock(&(profile->reqLock));
+    dest = (SAMLReqDest *) WXHash_GetEntry(&(profile->reqDests),
+                                           (void *) reqId, WXHash_StrHashFn,
+                                           WXHash_StrEqualsFn);
+    if (dest != NULL) {
+        if (dest->expiry >= now) {
+            retval = dest->destURL;
+            dest->destURL = NULL;
+        }
+        freeReqDest(profile, dest);
+    }
+    (void) WXThread_MutexUnlock(&(profile->reqLock));
+
+    return retval;
 }
 
 /* Standard initialization method for a SAML profile */
@@ -642,21 +782,29 @@ static NGXMGR_Profile *SAMLInit(NGXMGR_Profile *orig, const char *profileName,
         retval->isExtAuthOnly = FALSE;
         retval->debugReqResp = FALSE;
         retval->insecureNoSignature = FALSE;
-        retval->maxPendingRequests = SAML_DFLT_MAX_PENDING;
-        retval->maxPendingPerOrigin = SAML_DFLT_MAX_PENDING_ORIGIN;
 
         retval->attributes = NULL;
         retval->idpCertificate = NULL;
-        retval->reqHead = retval->reqTail = NULL;
+        retval->activeHead = retval->activeTail = NULL;
+        retval->destHead = retval->destTail = NULL;
+        retval->destSize = 0;
+        retval->destWarnTime = 0;
         if ((!WXDict_Init(&(retval->attrMap), 64, FALSE)) ||
-                (!WXHash_InitTable(&(retval->reqSessions), 64)) ||
-                (!WXHash_InitTable(&(retval->reqOrigins), 64))) {
+                (!WXHash_InitTable(&(retval->reqActive), 64)) ||
+                (!WXHash_InitTable(&(retval->reqDests), 64))) {
             WXLog_Error("Memory failure allocating mapping content");
             WXFree(retval);
             return NULL;
         }
         if (WXThread_MutexInit(&(retval->reqLock), FALSE) != WXTRC_OK) {
             WXLog_Error("Failed to initialize SAML request tracking lock");
+            WXFree(retval);
+            return NULL;
+        }
+
+        /* Kept for the life of the profile, reload does not lose logins */
+        if (RAND_bytes(retval->reqKey, SAML_REQ_KEY_LEN) != 1) {
+            WXLog_Error("Unable to obtain secure random data for request key");
             WXFree(retval);
             return NULL;
         }
@@ -671,12 +819,6 @@ static NGXMGR_Profile *SAMLInit(NGXMGR_Profile *orig, const char *profileName,
         /* Possibly memory leak here, turning a blind eye... */
         WXLog_Error("SAML configuration binding error: %s", errMsg);
         return NULL;
-    }
-    if (retval->maxPendingRequests <= 0) {
-        retval->maxPendingRequests = SAML_DFLT_MAX_PENDING;
-    }
-    if (retval->maxPendingPerOrigin <= 0) {
-        retval->maxPendingPerOrigin = SAML_DFLT_MAX_PENDING_ORIGIN;
     }
 
     /* Translate the attribute mappings */
@@ -751,13 +893,12 @@ static NGXMGR_Profile *SAMLInit(NGXMGR_Profile *orig, const char *profileName,
 static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
                               char *sourceIpAddr, char *request) {
     char *url, *enc, *sessReqId = NULL, tmBuff[64], xmlBuff[1024];
+    char *loginToken = NULL, *destURL = NULL, *longDest = NULL;
     SAMLProfile *profile = (SAMLProfile *) prf;
     WXMLNamespace *samlNs, *samlpNs, authNs;
     WXMLElement *authnReqElmnt = NULL;
     BIO *base64Enc = NULL, *base64Buff;
-    SAMLReqSession *reqSession = NULL;
     char *deflateBuff = NULL;
-    char *loginToken = NULL;
     z_stream deflateStrm;
     WXBuffer buffer;
     BUF_MEM *bptr;
@@ -767,44 +908,27 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
     /* Initialize this up front for cleanup */
     WXBuffer_InitLocal(&buffer, xmlBuff, sizeof(xmlBuff));
 
-    /* Allocate and record a pending session instance */
-    /* Req id is internal so just need to meet SAML 1.3.4 collision req */
-    sessReqId = NGXMGR_GenerateSessionId(32);
-    if (sessReqId == NULL) goto memfail;
-    loginToken = NGXMGR_GenerateSessionId(GlobalData.sessionIdLen);
-    if (loginToken == NULL) goto memfail;
-    reqSession = (SAMLReqSession *) WXMalloc(sizeof(SAMLReqSession));
-    if (reqSession == NULL) goto memfail;
-    reqSession->reqSessionId = (char *) WXStrDup(sessReqId);
-    if (reqSession->reqSessionId == NULL) {
-        WXFree(reqSession);
-        reqSession = NULL;
-        goto memfail;
-    }
-    reqSession->destURL = NULL;
-    reqSession->loginToken = (char *) WXStrDup(loginToken);
-    if (reqSession->loginToken == NULL) {
-        freeReqSession(reqSession);
-        reqSession = NULL;
-        goto memfail;
-    }
-    reqSession->start = time((time_t *) NULL);
-    reqSession->prev = reqSession->next = NULL;
-    reqSession->origin = NULL;
+    /* Target/record appropriate destination, build deterministic reqId */
     if (strncmp(request, "GET ", 4) == 0) {
         /* Rejection here also NULLs back to default index */
-        reqSession->destURL = safeDestURL(request + 4);
+        destURL = safeDestURL(request + 4);
     } else {
         /* Fall back to the configured default index */
     }
-    (void) WXThread_MutexLock(&(profile->reqLock));
-    if (!trackReqSession(profile, reqSession, sourceIpAddr)) {
-        (void) WXThread_MutexUnlock(&(profile->reqLock));
-        freeReqSession(reqSession);
-        reqSession = NULL;
-        goto memfail;
+    if ((destURL != NULL) && (strlen(destURL) > SAML_MAX_RELAY_STATE)) {
+        longDest = destURL;
+        destURL = NULL;
     }
-    (void) WXThread_MutexUnlock(&(profile->reqLock));
+    sessReqId = generateReqId(profile, destURL);
+    if (sessReqId == NULL) goto memfail;
+    if (longDest != NULL) {
+        /* Not fatal, just fall back to the default index */
+        if (!storeReqDest(profile, sessReqId, longDest)) WXFree(longDest);
+        longDest = NULL;
+    }
+    loginToken = NGXMGR_DeriveLoginToken(profile->reqKey, SAML_REQ_KEY_LEN,
+                                         sessReqId, GlobalData.sessionIdLen);
+    if (loginToken == NULL) goto memfail;
 
     /* Build the authentication request document based on details and config */
     authNs.prefix = "samlp";
@@ -907,6 +1031,7 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
                            "Internal Error: failure in SAML redirect");
         WXFree(deflateBuff);
         WXBuffer_Destroy(&buffer);
+        if (destURL != NULL) WXFree(destURL);
         WXFree(loginToken);
         WXFree(sessReqId);
         return;
@@ -923,8 +1048,6 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
     BIO_get_mem_ptr(base64Enc, &bptr);
     WXFree(deflateBuff); deflateBuff = NULL;
 
-    /* TODO - RelayState determination? */
-
     /* Finally, generate and issue the encoded URL redirect/request instance */
     WXBuffer_Empty(&buffer);
     if ((WXBuffer_Pack(&buffer, "na*c", (uint16_t) strlen(loginToken),
@@ -935,11 +1058,18 @@ static void SAMLProcessVerify(NGXMGR_Profile *prf, NGXModuleConnection *conn,
             (WXURL_EscapeURI(&buffer, bptr->data,
                              bptr->length) == NULL)) goto memfail;
 
+    /* Destination is returned in the RelayState, protected by the id */
+    if (destURL != NULL) {
+        if ((WXBuffer_Append(&buffer, "&RelayState=", 12, TRUE) == NULL) ||
+                (WXURL_EscapeURI(&buffer, destURL, -1) == NULL)) goto memfail;
+    }
+
     /* Tally ho! */
     NGXMGR_IssueResponse(conn, NGXMGR_LOGIN_REDIRECT,
                          buffer.buffer, buffer.length);
     BIO_free_all(base64Enc);
     WXBuffer_Destroy(&buffer);
+    if (destURL != NULL) WXFree(destURL);
     WXFree(loginToken);
     WXFree(sessReqId);
 
@@ -950,18 +1080,8 @@ memfail:
     if (base64Enc != NULL) BIO_free_all(base64Enc);
     if (deflateBuff != NULL) WXFree(deflateBuff);
     WXBuffer_Destroy(&buffer);
-    if (reqSession != NULL) {
-        /* Only discard if still tracked (could have been evicted) */
-        (void) WXThread_MutexLock(&(profile->reqLock));
-        reqSession = (SAMLReqSession *) WXHash_GetEntry(
-                                    &(profile->reqSessions), sessReqId,
-                                    WXHash_StrHashFn, WXHash_StrEqualsFn);
-        if (reqSession != NULL) {
-            removeReqSession(profile, reqSession);
-            freeReqSession(reqSession);
-        }
-        (void) WXThread_MutexUnlock(&(profile->reqLock));
-    }
+    if (longDest != NULL) WXFree(longDest);
+    if (destURL != NULL) WXFree(destURL);
     if (loginToken != NULL) WXFree(loginToken);
     if (sessReqId != NULL) WXFree(sessReqId);
     WXLog_Error("Memory allocation failure!");
@@ -1202,18 +1322,18 @@ static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
                       char *sourceIpAddr, char *loginToken, char *data,
                       int dataLen) {
     WXMLElement *root = NULL, *node, *chld, *prnt, *conf, *val, *attrs, *attv;
-    char *ptr, *samlResp, *decSamlResp = NULL, errorMsg[1024], *nameId;
-    char *reason = "processing error", *respInResponseTo;
+    char *ptr, *reason = "processing error", *respInResponseTo, *relayState;
+    char *samlResp, *decSamlResp = NULL, errorMsg[1024], *nameId, *longDest;
     WXMLLinkedElement *signedRefs = NULL, *sref;
     SAMLProfile *profile = (SAMLProfile *) prf;
     BIO *base64Dec, *base64Buff = NULL;
-    SAMLReqSession *reqSession;
     WXDictionary attributes;
     WXHashTable postData;
     char *destURL = NULL;
     WXMLAttribute *attr;
     SAMLLoginInfo *info;
     const char *key;
+    time_t expiry;
     int len;
 
     /* Decode the form arguments */
@@ -1430,30 +1550,42 @@ static void SAMLLogin(NGXMGR_Profile *prf, NGXModuleConnection *conn,
             WXLog_Warn("Assertion/Response InResponseTo mismatch, skipping");
             conf = NULL;
         } else if (conf != NULL) {
-            (void) WXThread_MutexLock(&(profile->reqLock));
-            reqSession = WXHash_GetEntry(&(profile->reqSessions), attr->value,
+            /* Request is consumed before the login cookie check */
+            relayState = WXHash_GetEntry(&postData, "RelayState",
                                          WXHash_StrHashFn, WXHash_StrEqualsFn);
-            if (reqSession != NULL) removeReqSession(profile, reqSession);
-            (void) WXThread_MutexUnlock(&(profile->reqLock));
-
-            if (reqSession == NULL) {
-                WXLog_Warn("Unsolicited or replay Assertion, skipping");
-                conf = NULL;
-            } else if ((loginToken == NULL) ||
-                         ((*loginToken != '\0') &&
-                           ((strlen(loginToken) !=
-                                  strlen(reqSession->loginToken)) ||
-                            (CRYPTO_memcmp(loginToken, reqSession->loginToken,
-                                           strlen(loginToken)) != 0)))) {
-                /* Login CSRF, response from browser that did not initiate */
-                WXLog_Warn("Assertion login cookie missing/mismatch, skipping");
-                freeReqSession(reqSession);
+            if ((relayState != NULL) && (*relayState == '\0')) {
+                relayState = NULL;
+            }
+            if ((!validateReqId(profile, attr->value, relayState,
+                                &expiry)) ||
+                    (!markReqActive(profile, attr->value, expiry))) {
                 conf = NULL;
             } else {
-                /* Steal the destination for use in the redirect */
-                if (destURL != NULL) WXFree(destURL);
-                destURL = reqSession->destURL;  reqSession->destURL = NULL;
-                freeReqSession(reqSession);
+                /* Valid (so far), pull long destination if applicable */
+                longDest = NULL;
+                if (relayState == NULL) {
+                    longDest = grabReqDest(profile, attr->value);
+                }
+
+                /* Verify browser binding if enabled */
+                if ((loginToken == NULL) ||
+                        ((*loginToken != '\0') &&
+                             (!checkLoginToken(profile, attr->value,
+                                               loginToken)))) {
+                    /* Login CSRF, response from browser that did not start */
+                    WXLog_Warn("Assertion login cookie missing/mismatch, "
+                               "skipping");
+                    if (longDest != NULL) WXFree(longDest);
+                    conf = NULL;
+                } else {
+                    /* Collect destination from relay state or long dest */
+                    if (destURL != NULL) WXFree(destURL);
+                    destURL = longDest;
+                    if (relayState != NULL) {
+                        destURL = (char *) WXStrDup(relayState);
+                        if (destURL == NULL) goto memfail;
+                    }
+                }
             }
         }
 
