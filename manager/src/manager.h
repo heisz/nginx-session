@@ -32,6 +32,9 @@ typedef struct {
     /* Maximum accepted request size from the module (default: 1MB) */
     size_t maxRequestSize;
 
+    /* Limit on concurrent module connections, zero for none (default: 512) */
+    size_t maxConnections;
+
     /* Fiber scheduler processor count, zero to default to the CPU count */
     size_t schedulerProcessors;
 
@@ -82,7 +85,8 @@ void NGXMGR_ReturnDBConnection(WXDBConnection *conn);
 /*
  * Container element for an instance of a connection from the nginx module.
  */
-typedef struct {
+typedef struct NGXModuleConnection NGXModuleConnection;
+struct NGXModuleConnection {
     /* Underlying network connection from module */
     WXSocket connectionHandle;
 
@@ -95,11 +99,19 @@ typedef struct {
 
     /* Set on unrecoverable (memory) errors, connection is dropped */
     int closeRequested;
-} NGXModuleConnection;
+
+    /* Transfer state and time of entry, for limits/timeouts (under lock) */
+    int state;
+    time_t stateTime;
+    NGXModuleConnection *prevConn, *nextConn;
+};
 
 /* Management methods for the above, from requests.c */
 void NGXMGR_AllocateConnection(WXSocket connHandle, const char *origin);
 void NGXMGR_DestroyConnection(NGXModuleConnection *conn);
+
+/* Periodic (housekeeping) release of stalled module connections */
+void NGXMGR_ExpireConnections();
 
 /* And the common response methods (for use by the profiles) */
 void NGXMGR_IssueResponse(NGXModuleConnection *conn, uint8_t code,
@@ -160,6 +172,9 @@ void NGXMGR_InitializeSessions();
 char *NGXMGR_GenerateSessionId(int idlen);
 int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
                            int profileIPLocked, WXBuffer *attrs);
+
+/* Periodic (housekeeping) discard of expired or idle sessions, on fiber */
+void NGXMGR_ExpireSessions();
 
 /* Callback definition for asynchronous session completion */
 /* All data is internally managed, this method must not yield (under lock) */

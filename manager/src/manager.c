@@ -56,6 +56,7 @@ NGXMGRGlobalDataType GlobalData = {
     /* svcBindService = */ NULL /* 5344 */,
     /* svcSocketGroup = */ NULL,
     /* maxRequestSize = */ 1048576,
+    /* maxConnections = */ 512,
     /* schedulerProcessors = */ 0,
 
     /* dataSourceName = */ NULL,
@@ -88,6 +89,8 @@ static WXJSONBindDefn cfgBindings[] = {
       offsetof(NGXMGRGlobalDataType, svcSocketGroup), FALSE },
     { "service.maxRequestSize", WXJSONBIND_SIZE,
       offsetof(NGXMGRGlobalDataType, maxRequestSize), FALSE },
+    { "service.maxConnections", WXJSONBIND_SIZE,
+      offsetof(NGXMGRGlobalDataType, maxConnections), FALSE },
 
     { "system.scheduler.processors", WXJSONBIND_SIZE,
       offsetof(NGXMGRGlobalDataType, schedulerProcessors), FALSE },
@@ -460,6 +463,23 @@ static void acceptHandler(void *arg) {
     }
 }
 
+/* Interval (seconds) for sweeping abandoned sessions from memory */
+#define SESSION_SWEEP_INTERVAL 60
+
+/* Fiber to periodically release stalled connections and dead sessions */
+static void housekeepingHandler(void *arg) {
+    int ticks = 0;
+
+    while (TRUE) {
+        snooze(1000000);
+        NGXMGR_ExpireConnections();
+        if (++ticks >= SESSION_SWEEP_INTERVAL) {
+            NGXMGR_ExpireSessions();
+            ticks = 0;
+        }
+    }
+}
+
 /* Thread to periodically handle the netpoll action in the scheduler */
 static void *netPollHandler(void *arg) {
     while (TRUE) {
@@ -669,6 +689,10 @@ int main(int argc, char **argv) {
     }
     if (GMPS_Start(signalHandler, (void *) (uintptr_t) sigFd) == NULL) {
         WXLog_Error("Failed to start the signal processing fiber");
+        exit(1);
+    }
+    if (GMPS_Start(housekeepingHandler, NULL) == NULL) {
+        WXLog_Error("Failed to start the housekeeping fiber");
         exit(1);
     }
 

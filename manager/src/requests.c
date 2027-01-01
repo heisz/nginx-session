@@ -7,9 +7,11 @@
  */
 #include "stdconfig.h"
 #include <arpa/inet.h>
+#include <sys/socket.h>
 #include <ctype.h>
 #include "manager.h"
 #include "socket.h"
+#include "thread.h"
 #include "log.h"
 #include "mem.h"
 
@@ -19,6 +21,43 @@
 /* Forward declaration of the per-connection fiber handler */
 static void connectionHandler(void *arg);
 
+/* Seconds allowed for a request/response once started (or after connect) */
+#define CONN_TRANSIT_TIMEOUT 10
+
+/* Largest body content read at once, the buffer grows as data arrives */
+#define REQUEST_READ_CHUNK 65536
+
+/* Connection states, only idle and transit connections can be released */
+#define CONN_IDLE 0
+#define CONN_TRANSIT 1
+#define CONN_PROCESSING 2
+#define CONN_CLOSING 3
+
+/* Tracking of the active connections, for the limit and the timeouts */
+static NGXModuleConnection *connections = NULL;
+static WXThread_Mutex connectionsLock = WXTHREAD_MUTEX_STATIC_INIT;
+static size_t connectionCount = 0;
+static time_t lastLimitWarning = 0;
+
+/* Update the connection state, closing connections cannot change (duh) */
+static void setConnectionState(NGXModuleConnection *conn, int state) {
+    (void) WXThread_MutexLock(&connectionsLock);
+    if (conn->state != CONN_CLOSING) {
+        conn->state = state;
+        conn->stateTime = time((time_t *) NULL);
+    }
+    (void) WXThread_MutexUnlock(&connectionsLock);
+}
+
+/* Mark and signal a module connection instance to close (called under lock) */
+static void releaseConnection(NGXModuleConnection *conn) {
+    conn->state = CONN_CLOSING;
+    connectionCount--;
+
+    /* Fiber will get disconnect and manage cleanup */
+    (void) shutdown((int) conn->connectionHandle, SHUT_RDWR);
+}
+
 /**
  * Allocate a new module connection instance and spawn the fiber that
  * processes the associated request(s).
@@ -27,7 +66,9 @@ static void connectionHandler(void *arg);
  * @param origin IP address for the connection as obtained from the accept().
  */
 void NGXMGR_AllocateConnection(WXSocket connHandle, const char *origin) {
-    NGXModuleConnection *conn;
+    NGXModuleConnection *conn, *scan, *idle = NULL;
+    time_t now = time((time_t *) NULL);
+    int warn;
 
     /* Fiber requires a non-blocking socket instance */
     if (WXSocket_SetNonBlockingState(connHandle, TRUE) != WXNRC_OK) {
@@ -50,6 +91,47 @@ void NGXMGR_AllocateConnection(WXSocket connHandle, const char *origin) {
     (void) WXBuffer_Init(&(conn->request), 0);
     (void) WXBuffer_Init(&(conn->response), 0);
 
+    /* If restricted and at limit, release longest idle connection */
+    (void) WXThread_MutexLock(&connectionsLock);
+    if ((GlobalData.maxConnections != 0) &&
+            (connectionCount >= GlobalData.maxConnections)) {
+        scan = connections;
+        while (scan != NULL) {
+            /* List is in time-order, so ties are the oldest */
+            if ((scan->state == CONN_IDLE) &&
+                    ((idle == NULL) || (scan->stateTime <= idle->stateTime))) {
+                idle = scan;
+            }
+            scan = scan->nextConn;
+        }
+
+        if (idle == NULL) {
+            /* All connections are busy, issue warning (but not like crazy) */
+            warn = (now != lastLimitWarning);
+            lastLimitWarning = now;
+            (void) WXThread_MutexUnlock(&connectionsLock);
+            if (warn) {
+                WXLog_Warn("Connection limit reached, rejecting %s", origin);
+            }
+            WXBuffer_Destroy(&(conn->request));
+            WXBuffer_Destroy(&(conn->response));
+            WXFree(conn);
+            WXSocket_Close(connHandle);
+            return;
+        }
+        releaseConnection(idle);
+    }
+
+    /* Add to tracking, first request is expected immediately */
+    conn->state = CONN_TRANSIT;
+    conn->stateTime = now;
+    conn->prevConn = NULL;
+    conn->nextConn = connections;
+    if (connections != NULL) connections->prevConn = conn;
+    connections = conn;
+    connectionCount++;
+    (void) WXThread_MutexUnlock(&connectionsLock);
+
     /* Spawn the fiber to process, handler owns the connection from here */
     if (GMPS_Start(connectionHandler, conn) == NULL) {
         WXLog_Error("Failed to start fiber for module connection");
@@ -63,6 +145,17 @@ void NGXMGR_AllocateConnection(WXSocket connHandle, const char *origin) {
  * @param conn The connection to clean up (fully released).
  */
 void NGXMGR_DestroyConnection(NGXModuleConnection *conn) {
+    /* Remove tracking, so release does not reach a closed socket */
+    (void) WXThread_MutexLock(&connectionsLock);
+    if (conn->prevConn != NULL) {
+        conn->prevConn->nextConn = conn->nextConn;
+    } else {
+        connections = conn->nextConn;
+    }
+    if (conn->nextConn != NULL) conn->nextConn->prevConn = conn->prevConn;
+    if (conn->state != CONN_CLOSING) connectionCount--;
+    (void) WXThread_MutexUnlock(&connectionsLock);
+
     WXBuffer_Destroy(&(conn->request));
     WXBuffer_Destroy(&(conn->response));
 
@@ -72,6 +165,27 @@ void NGXMGR_DestroyConnection(NGXModuleConnection *conn) {
         WXSocket_Close(conn->connectionHandle);
     }
     WXFree(conn);
+}
+
+/* Scan for and release any module connections that have stalled */
+void NGXMGR_ExpireConnections() {
+    NGXModuleConnection *conn;
+    time_t now = time((time_t *) NULL);
+    int cnt = 0;
+
+    (void) WXThread_MutexLock(&connectionsLock);
+    conn = connections;
+    while (conn != NULL) {
+        if ((conn->state == CONN_TRANSIT) &&
+                ((now - conn->stateTime) > CONN_TRANSIT_TIMEOUT)) {
+            releaseConnection(conn);
+            cnt++;
+        }
+        conn = conn->nextConn;
+    }
+    (void) WXThread_MutexUnlock(&connectionsLock);
+
+    if (cnt != 0) WXLog_Warn("Released %d stalled module connection(s)", cnt);
 }
 
 /**
@@ -331,6 +445,10 @@ static int recvFully(NGXModuleConnection *conn, uint8_t *buff, int len,
         rc = WXSocket_Recv(conn->connectionHandle, buff + offset,
                            len - offset, 0);
         if (rc > 0) {
+            /* Idle connection becomes active (timed) with a new request */
+            if ((isHeader) && (offset == 0)) {
+                setConnectionState(conn, CONN_TRANSIT);
+            }
             offset += rc;
             continue;
         }
@@ -408,6 +526,7 @@ static int sendFully(NGXModuleConnection *conn) {
  */
 static void connectionHandler(void *arg) {
     NGXModuleConnection *conn = (NGXModuleConnection *) arg;
+    int len;
 
     /* Repeat until closed */
     while (TRUE) {
@@ -431,25 +550,32 @@ static void connectionHandler(void *arg) {
             break;
         }
 
-        /* Allocate and read the body of the request */
-        if (WXBuffer_EnsureCapacity(&(conn->request), conn->requestLength,
-                                    TRUE) == NULL) {
-            WXLog_Error("Unable to allocate request buffer (len %d)",
-                        conn->requestLength);
-            break;
-        }
+        /* Read the body of the request, only allocating as data arrives */
         conn->request.length = conn->request.offset = 0;
-        if (!recvFully(conn, conn->request.buffer,
-                       conn->requestLength, FALSE)) break;
-        conn->request.length = conn->requestLength;
+        while ((len = conn->requestLength - (int) conn->request.length) > 0) {
+            if (len > REQUEST_READ_CHUNK) len = REQUEST_READ_CHUNK;
+            if (WXBuffer_EnsureCapacity(&(conn->request), len,
+                                        FALSE) == NULL) {
+                WXLog_Error("Unable to allocate request buffer (len %d)",
+                            conn->requestLength);
+                break;
+            }
+            if (!recvFully(conn, conn->request.buffer + conn->request.length,
+                           len, FALSE)) break;
+            conn->request.length += len;
+        }
+        if (conn->request.length != (size_t) conn->requestLength) break;
         conn->requestLength = 0;
 
         /* Process request content, stages outbound response */
+        setConnectionState(conn, CONN_PROCESSING);
         processRequest(conn);
 
         /* Break loop on failure, otherwise send response (ditto) */
         if (conn->closeRequested) break;
+        setConnectionState(conn, CONN_TRANSIT);
         if (!sendFully(conn)) break;
+        setConnectionState(conn, CONN_IDLE);
     }
 
     NGXMGR_DestroyConnection(conn);
