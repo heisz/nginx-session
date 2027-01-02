@@ -25,7 +25,8 @@ static WXThread_Mutex sessionLogLock = WXTHREAD_MUTEX_STATIC_INIT;
 #define SESSION_LOG_LIMIT 4096
 void NGXMGR_SessionLog(const char *format, ...) {
     char message[SESSION_LOG_LIMIT];
-    int idx, len;
+    int idx, idy, len, seq, valid;
+    uint8_t ch, nxt;
     va_list ap;
 
     /* Quick check to avoid lock/format if logging inactive */
@@ -40,10 +41,47 @@ void NGXMGR_SessionLog(const char *format, ...) {
     va_end(ap);
     if (len > SESSION_LOG_LIMIT - 3) len = SESSION_LOG_LIMIT - 3;
 
-    /* Discard control characters from request data */
+    /* Discard control characters (C0 and C1) from request data */
     for (idx = 0; idx < len; idx++) {
-        if ((((uint8_t) message[idx]) < 0x20) ||
-                (((uint8_t) message[idx]) == 0x7F)) message[idx] = '?';
+        ch = (uint8_t) message[idx];
+        if ((ch < 0x20) || (ch == 0x7F)) {
+            message[idx] = '?';
+            continue;
+        }
+        if (ch < 0x80) continue;
+
+        /* Only well-formed UTF-8 passes, raw 8-bit (C1) bytes do not */
+        if ((ch >= 0xC2) && (ch <= 0xDF)) {
+            seq = 2;
+        } else if ((ch >= 0xE0) && (ch <= 0xEF)) {
+            seq = 3;
+        } else if ((ch >= 0xF0) && (ch <= 0xF4)) {
+            seq = 4;
+        } else {
+            seq = 0;
+        }
+        valid = ((seq != 0) && (idx + seq <= len));
+        for (idy = 1; (valid) && (idy < seq); idy++) {
+            nxt = (uint8_t) message[idx + idy];
+            if ((nxt & 0xC0) != 0x80) valid = FALSE;
+        }
+
+        /* Encoded C1 (U+0080-U+009F), overlong, surrogate or out of range */
+        if (valid) {
+            nxt = (uint8_t) message[idx + 1];
+            if (((ch == 0xC2) && (nxt < 0xA0)) ||
+                    ((ch == 0xE0) && (nxt < 0xA0)) ||
+                    ((ch == 0xED) && (nxt > 0x9F)) ||
+                    ((ch == 0xF0) && (nxt < 0x90)) ||
+                    ((ch == 0xF4) && (nxt > 0x8F))) valid = FALSE;
+        }
+
+        /* Replace just the lead, any trailing bytes are rechecked as such */
+        if (!valid) {
+            message[idx] = '?';
+        } else {
+            idx += seq - 1;
+        }
     }
     (void) strcpy(message + len, "\n");
 
