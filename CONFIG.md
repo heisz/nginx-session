@@ -221,8 +221,9 @@ cookie is never set and every login is rejected.
 If non-zero, a session that the manager has validated (for the
 **session_redirect** and **session_verify** directives) is cached inside Nginx
 for the given _time_, along with its session attributes/variables.  Subsequent
-requests with the same session identifier, profile and client address are then
-redirected to the _valid_ target directly, without contacting the manager.
+requests with the same session identifier, manager, profile and client address
+are then redirected to the _valid_ target directly, without contacting the
+manager.
 Once the _time_ has elapsed, the next request is validated by the manager
 again.  If zero (default), every request is validated with the manager.
 
@@ -239,4 +240,6 @@ session be noticed.
 Defines the _size_ of the shared memory zone (common to all worker processes)
 used for the **session_localcache** entries.  The zone is only allocated if
 caching is enabled somewhere in the configuration.  It is a FIFO queue, oldest
-cache entries will be discarded in light of a new cache entry if full.
+cache entries will be discarded in light of a new cache entry if full.  The
+zone is retained across a configuration reload but the existing cache entries
+are discarded, in case the manager or profile definitions have changed.

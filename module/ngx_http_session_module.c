@@ -1,7 +1,7 @@
 /*
  * Primary module engine entry point for the NGINX session management module.
  *
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -1014,6 +1014,8 @@ static ngx_int_t ngx_http_session_request_handler(ngx_http_request_t *req) {
         ngx_log_debug0(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
                        "*** session manager: no session id found");
     }
+    /* Suppress the unused variable for non-debug builds */
+    (void) id_src;
 
     /* All actions discard session cache, potential change or logout */
     if ((slcf->sess_req == NGXMGR_SESSION_ACTION) && (session_id.len != 0)) {

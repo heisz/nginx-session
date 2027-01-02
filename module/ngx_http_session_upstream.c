@@ -1,7 +1,7 @@
 /*
  * Custom NGINX upstream implementation for binary manager communication.
  *
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -114,11 +114,13 @@ static ngx_int_t ngx_http_session_reinit_request(ngx_http_request_t *req) {
 }
 
 /* Note, this needs to align exactly with the enumeration */
+#if (NGX_DEBUG)
 static char *ngx_https_session_rcstr[] = {
     "response_pending", "session_invalid", "session_continue",
     "session_establish", "external_redirect", "login_redirect",
     "content_response", "error_response", "status_content", "unknown"
 };
+#endif
 
 /* Fixed attributes of the pending login cookie, cross-site for IdP POST */
 #define NGX_HTTP_SESSION_REQ_COOKIE_ATTRS \

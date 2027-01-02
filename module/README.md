@@ -70,12 +70,14 @@ so the request body is fully read before anything is sent to the manager.
 
 If `session_localcache` is enabled for a `session_redirect` or
 `session_verify` location, a `CONTINUE` response is also recorded in a shared
-memory zone (keyed by session id, matched against profile and client address,
-holding the attribute set). A later request that hits an unexpired entry skips
-steps 2-4 entirely: the attributes are attached and the content handler issues
-the same internal redirect to *valid* that X-Accel-Redirect would have done. A
-`session_action` for a session id removes any cached entry before the action
-is sent to the manager. Only `CONTINUE` is ever cached.
+memory zone (keyed by session id, matched against manager upstream, profile
+and client address, holding the attribute set). A later request that hits an
+unexpired entry skips steps 2-4 entirely: the attributes are attached and the
+content handler issues the same internal redirect to *valid* that
+X-Accel-Redirect would have done. A `session_action` for a session id removes
+any cached entry before the action is sent to the manager. Only `CONTINUE` is
+ever cached. Entries carry the configuration generation that stored them, so a
+reload discards all existing entries.
 
 ### Session Identifier Discovery
 
