@@ -935,6 +935,9 @@ static void ngx_http_session_parse_oauth(ngx_http_request_t *req,
     }
 }
 
+/* Maximum session identifier length (upper limit of the manager idLength) */
+#define NGX_HTTP_SESSION_MAX_ID_LEN 1024
+
 /**
  * Request handler for session redirect/verify bound request handling, pulling
  * and verifying session information and then redirecting appropriately.
@@ -1003,6 +1006,15 @@ static ngx_int_t ngx_http_session_request_handler(ngx_http_request_t *req) {
             ngx_http_session_find_param(req, &oauth_token_str, &session_id);
             id_src = "oauthv1 query parameter";
         }
+    }
+
+    /* Discard malformed (or oversized) identifiers, treated as not present */
+    if ((session_id.len > NGX_HTTP_SESSION_MAX_ID_LEN) ||
+            (!ngx_http_session_valid_id(session_id.data, session_id.len))) {
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                       "*** session manager: invalid session id from %s",
+                       id_src);
+        session_id.len = 0;
     }
 
     /* Log enough to know it, but not be a security violation */

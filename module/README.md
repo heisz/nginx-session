@@ -111,6 +111,10 @@ bodies buffered to a temp file are not scanned.
 Parameter values are URL-decoded. Parameter names are compared literally, so
 do not URL-encode them.
 
+An identifier longer than 1024 bytes, or with any character outside letters,
+digits, `_` and `.` (such as a decoded `%00`), is discarded and the request
+proceeds as if none was found.
+
 ### Session Variables
 
 The manager returns *session attributes* with `CONTINUE` and `ESTABLISH`

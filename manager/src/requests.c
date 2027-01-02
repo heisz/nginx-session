@@ -1,7 +1,7 @@
 /**
  * Methods for handling the various requests to the session manager.
  *
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -279,6 +279,9 @@ static char *readReqEntry(char **ptr, int *len) {
     if (*len < 3) return NULL;
     slen = ntohs(*((uint16_t *) *ptr));
     if ((slen > *len - 3) || (*(*ptr + 2 + slen) != '\0')) return NULL;
+
+    /* No embedded nulls, the string must be exactly the encoded length */
+    if (memchr(*ptr + 2, '\0', slen) != NULL) return NULL;
 
     retval = *ptr + 2;
     *ptr += slen + 3;

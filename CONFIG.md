@@ -18,7 +18,10 @@ mechanisms depending on the actual authentication model being used.  The
 following lists the various directives in priority order, in that the first
 one to find a potential session identifier (non-empty value) will be
 used - the module and associated manager will not validate _all_ possible
-session idenitifier values in the hope of finding a valid instance.
+session idenitifier values in the hope of finding a valid instance.  A value
+longer than 1024 characters or containing anything other than letters, digits,
+underscore and period (the characters of a manager issued identifier) is
+discarded, as if no session identifier was provided.
 
 > Syntax: **session_form_parameter** [_name_];  
 > Default: depends on context  
@@ -245,4 +248,6 @@ used for the **session_localcache** entries.  The zone is only allocated if
 caching is enabled somewhere in the configuration.  It is a FIFO queue, oldest
 cache entries will be discarded in light of a new cache entry if full.  The
 zone is retained across a configuration reload but the existing cache entries
-are discarded, in case the manager or profile definitions have changed.
+are discarded, in case the manager or profile definitions have changed.  A
+session whose cache entry would exceed one eighth of the zone _size_ (large
+attribute sets) is not cached.
