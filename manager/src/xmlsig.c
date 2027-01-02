@@ -70,11 +70,56 @@ static WXMLElement *getNextElement(WXMLElement *start) {
     return NULL;
 }
 
+/* Base64 decode utility, accommodating allowed whitespace from the XSD */
+static int decodeBase64(const char *text, uint8_t **data) {
+    BIO *base64Dec, *base64Buff;
+    char *compact;
+    int len = 0;
+
+    /* As stated, strip embedded whitespace prior to processing */
+    *data = NULL;
+    compact = (char *) WXMalloc(strlen(text) + 1);
+    if (compact == NULL) return -1;
+    while (*text != '\0') {
+        if ((*text != ' ') && (*text != '\t') && (*text != '\r') &&
+                (*text != '\n')) compact[len++] = *text;
+        text++;
+    }
+    if (len == 0) {
+        WXFree(compact);
+        return 0;
+    }
+
+    /* Base 64 decode the result, with cleanups on encoding/memfail */
+    *data = (uint8_t *) WXMalloc(len + 2);
+    base64Buff = BIO_new_mem_buf(compact, len);
+    base64Dec = BIO_new(BIO_f_base64());
+    if ((*data == NULL) || (base64Buff == NULL) || (base64Dec == NULL)) {
+        if (*data != NULL) WXFree(*data);
+        if (base64Buff != NULL) BIO_free_all(base64Buff);
+        if (base64Dec != NULL) BIO_free_all(base64Dec);
+        WXFree(compact);
+        *data = NULL;
+        return -1;
+    }
+    base64Buff = BIO_push(base64Dec, base64Buff);
+    BIO_set_flags(base64Buff, BIO_FLAGS_BASE64_NO_NL);
+    len = BIO_read(base64Buff, *data, len);
+    BIO_free_all(base64Buff);
+    WXFree(compact);
+    if (len <= 0) {
+        WXFree(*data);
+        *data = NULL;
+        return 0;
+    }
+
+    return len;
+}
+
 /* Broken out method to process single reference with cleanup */
 static void validateReference(WXMLLinkedElement **signedRefs,
                               WXMLElement *refElmnt, WXHashTable *idMap) {
     uint8_t encData[2048], *digest= NULL;
-    BIO *base64Dec, *base64Buff = NULL;
     WXMLLinkedElement *lelmnt, *entry;
     WXMLElement *target, *digValue;
     EVP_MD_CTX *mdctx = NULL;
@@ -134,17 +179,9 @@ static void validateReference(WXMLLinkedElement **signedRefs,
         WXBuffer_Destroy(&encBuffer);
         return;
     }
-    diglen = strlen(digValue->content);
-    digest = WXMalloc(diglen + 2);
-    if (digest == NULL) goto memfail;
-    base64Buff = BIO_new_mem_buf(digValue->content, diglen);
-    base64Dec = BIO_new(BIO_f_base64());
-    if ((base64Buff == NULL) || (base64Dec == NULL)) goto memfail;
-    base64Buff = BIO_push(base64Dec, base64Buff);
-    BIO_set_flags(base64Buff, BIO_FLAGS_BASE64_NO_NL);
-    diglen = BIO_read(base64Buff, digest, diglen);
-    BIO_free_all(base64Buff); base64Buff = NULL;
-    if (diglen <= 0) {
+    diglen = decodeBase64(digValue->content, &digest);
+    if (diglen < 0) goto memfail;
+    if (diglen == 0) {
         WXLog_Warn("Invalid base64 encoding of DigestValue");
         goto errclean;
     }
@@ -236,7 +273,6 @@ memfail:
 errclean:
     WXBuffer_Destroy(&encBuffer);
     if (digest != NULL) WXFree(digest);
-    if (base64Buff != NULL) BIO_free_all(base64Buff);
     if (mdctx != NULL) EVP_MD_CTX_destroy(mdctx);
 }
 
@@ -274,7 +310,6 @@ static void validateReferences(WXMLLinkedElement **signedRefs,
 static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
     WXMLElement *signedInfo, *sigValue;
     uint8_t encData[2048], *signature = NULL;
-    BIO *base64Dec, *base64Buff = NULL;
     EVP_MD_CTX *mdctx = NULL;
     WXMLAttribute *attr;
     WXBuffer encBuffer;
@@ -325,17 +360,9 @@ static int validateSignature(WXMLElement *sigElmnt, EVP_PKEY *key) {
         WXBuffer_Destroy(&encBuffer);
         return FALSE;
     }
-    siglen = strlen(sigValue->content);
-    signature = WXMalloc(siglen + 2);
-    if (signature == NULL) goto memfail;
-    base64Buff = BIO_new_mem_buf(sigValue->content, siglen);
-    base64Dec = BIO_new(BIO_f_base64());
-    if ((base64Buff == NULL) || (base64Dec == NULL)) goto memfail;
-    base64Buff = BIO_push(base64Dec, base64Buff);
-    BIO_set_flags(base64Buff, BIO_FLAGS_BASE64_NO_NL);
-    siglen = BIO_read(base64Buff, signature, siglen);
-    BIO_free_all(base64Buff); base64Buff = NULL;
-    if (siglen <= 0) {
+    siglen = decodeBase64(sigValue->content, &signature);
+    if (siglen < 0) goto memfail;
+    if (siglen == 0) {
         WXLog_Warn("Invalid base64 encoding of SignatureValue");
         goto errclean;
     }
@@ -411,7 +438,6 @@ memfail:
 errclean:
     WXBuffer_Destroy(&encBuffer);
     if (signature != NULL) WXFree(signature);
-    if (base64Buff != NULL) BIO_free_all(base64Buff);
     if (mdctx != NULL) EVP_MD_CTX_destroy(mdctx);
     return FALSE;
 }
