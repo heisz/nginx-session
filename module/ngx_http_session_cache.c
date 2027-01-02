@@ -26,6 +26,9 @@
 /* Number of expired entries to attempt to reclaim on each session store */
 #define NGX_HTTP_SESSCCH_EXPIRE_CNT 2
 
+/* Largest entry (fraction of the zone) to cache, so one can't dominate */
+#define NGX_HTTP_SESSCCH_MAX_ENTRY_FRAC 8
+
 /* Variant storage structure for the cached session, keyed by sid */
 typedef struct {
     ngx_str_node_t sid;
@@ -68,6 +71,9 @@ typedef struct {
 
     /* Configuration generation of this (cycle) instance for entry matching */
     ngx_uint_t generation;
+
+    /* Size limit for an individual cache entry, based on the zone size */
+    size_t max_entry;
 } ngx_http_session_cache_ctx_t;
 
 /* Initialization callback for the shared zone */
@@ -76,6 +82,8 @@ static ngx_int_t ngx_http_session_cache_zone_init(ngx_shm_zone_t *shm_zone,
     ngx_http_session_cache_ctx_t *ctx = shm_zone->data;
     ngx_http_session_cache_ctx_t *octx = data;
     size_t len;
+
+    ctx->max_entry = shm_zone->shm.size / NGX_HTTP_SESSCCH_MAX_ENTRY_FRAC;
 
     /* For reload, just init with the original references (but increment gen) */
     if (octx != NULL) {
@@ -110,6 +118,9 @@ static ngx_int_t ngx_http_session_cache_zone_init(ngx_shm_zone_t *shm_zone,
     if (ctx->shpool->log_ctx == NULL) return NGX_ERROR;
     ngx_sprintf(ctx->shpool->log_ctx, " in session cache zone \"%V\"%Z",
                 &(shm_zone->shm.name));
+
+    /* A full cache is expected (oldest are evicted), don't log alloc failure */
+    ctx->shpool->log_nomem = 0;
 
     return NGX_OK;
 }
@@ -284,6 +295,15 @@ void ngx_http_session_cache_store(ngx_http_request_t *req,
     /* If prior entry exists, discard it for replacement */
     nd = ngx_http_session_cache_find(ctx, session_id);
     if (nd != NULL) ngx_http_session_cache_delete(ctx, nd);
+
+    /* Too large an entry would flush many others, just leave it uncached */
+    if (len > ctx->max_entry) {
+        ngx_shmtx_unlock(&(ctx->shpool->mutex));
+        ngx_log_debug1(NGX_LOG_DEBUG_HTTP, req->connection->log, 0,
+                       "*** session manager: session too large to cache: %uz",
+                       len);
+        return;
+    }
 
     /* Scan back of queue for potentially expired/stale sessions (discard) */
     for (idx = 0; idx < NGX_HTTP_SESSCCH_EXPIRE_CNT; idx++) {
