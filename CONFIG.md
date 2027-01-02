@@ -225,7 +225,10 @@ requests with the same session identifier, manager, profile and client address
 are then redirected to the _valid_ target directly, without contacting the
 manager.
 Once the _time_ has elapsed, the next request is validated by the manager
-again.  If zero (default), every request is validated with the manager.
+again.  The _time_ of the location being accessed always applies, a session
+cached by a location with a longer _time_ is only accepted for the (shorter)
+_time_ of this location.  If zero (default), every request is validated with
+the manager.
 
 The cache is only intended to absorb bursts of activity, such as a web browser
 retrieving a collection of protected resources for a single page within a

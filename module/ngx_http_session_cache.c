@@ -32,6 +32,9 @@ typedef struct {
     ngx_queue_t queue;
     time_t expire;
 
+    /* Time the session was cached, for handling shorter location timeouts */
+    time_t stored;
+
     /* Configuration generation that cached the session (reload discards) */
     ngx_uint_t generation;
 
@@ -179,7 +182,7 @@ ngx_int_t ngx_http_session_cache_init_zone(ngx_conf_t *cf,
  * Validate the provided session id against the cache.
  *
  * @param req The associated HTTP request instance.
- * @param slcf The location configuration (manager and profile for matching).
+ * @param slcf The location configuration (manager, profile and lifespan).
  * @param session_id The session identifier extracted from the request.
  * @param attrs Returned copy (request pool) of the cached session attributes.
  * @return NGX_OK if a valid session was found, NGX_DECLINED if not found or
@@ -208,6 +211,12 @@ ngx_int_t ngx_http_session_cache_validate(ngx_http_request_t *req,
     /* Check for timeout or config reload, delete and decline if either */
     if ((ngx_time() >= nd->expire) || (nd->generation != ctx->generation)) {
         ngx_http_session_cache_delete(ctx, nd);
+        ngx_shmtx_unlock(&(ctx->shpool->mutex));
+        return NGX_DECLINED;
+    }
+
+    /* Specifics of current location might make a shorter timeout */
+    if (ngx_time() >= nd->stored + slcf->localcache) {
         ngx_shmtx_unlock(&(ctx->shpool->mutex));
         return NGX_DECLINED;
     }
@@ -321,7 +330,8 @@ void ngx_http_session_cache_store(ngx_http_request_t *req,
     nd->attrs.len = attrs->len;
     nd->attrs.data = ptr;
     ngx_memcpy(ptr, attrs->data, attrs->len);
-    nd->expire = ngx_time() + slcf->localcache;
+    nd->stored = ngx_time();
+    nd->expire = nd->stored + slcf->localcache;
     nd->generation = ctx->generation;
 
     /* Push the instance (id) into the cache lookup tree */
