@@ -1,7 +1,7 @@
 /**
  * Definition for messaging protocol of the nginx session management module.
  * 
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -165,9 +165,18 @@ typedef enum NGXMGR_Response {
     NGXMGR_STATUS_CONTENT_RESPONSE = 0x08,
 
     /*
+     * Response from action requests where the session has been terminated
+     * (logout).  Perform a 302 (temporarily moved) redirect as for the
+     * EXTERNAL_REDIRECT, also expiring the session cookie (if defined).
+     * Content contains the text of the redirect location (not a length-lead
+     * string).
+     */
+    NGXMGR_SESSION_LOGOUT = 0x09,
+
+    /*
      * Internal value for parse error handling (never sent).
      */
-    NGXMGR_ERROR_UNKNOWN = 0x09
+    NGXMGR_ERROR_UNKNOWN = 0x0A
 } NGXMGR_Response;
 
 #endif

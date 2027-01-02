@@ -249,9 +249,9 @@ URI, makes the module return `414 Request-URI Too Large`.
   page) or `ERROR_RESPONSE`.
 - **ACTION**: always handed to the profile's action handler with the action
   name, the session ID, the pending login token and any POST data. It typically
-  returns `SESSION_ESTABLISH` after a login, `EXTERNAL_REDIRECT`,
-  `CONTENT_RESPONSE`, `STATUS_CONTENT_RESPONSE` (API/JSON results such as OAuth
-  token responses and errors) or `ERROR_RESPONSE`.
+  returns `SESSION_ESTABLISH` after a login, `SESSION_LOGOUT` after a logout,
+  `EXTERNAL_REDIRECT`, `CONTENT_RESPONSE`, `STATUS_CONTENT_RESPONSE` (API/JSON
+  results such as OAuth token responses and errors) or `ERROR_RESPONSE`.
 
 ### Responses (manager → module)
 
@@ -266,7 +266,8 @@ URI, makes the module return `414 Request-URI Too Large`.
 | `0x06` | `NGXMGR_CONTENT_RESPONSE`  | uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `200`, given `Content-Type`, body streamed |
 | `0x07` | `NGXMGR_ERROR_RESPONSE`    | uint16 HTTP status, then raw HTML body    | `<status>`, `text/html`, body streamed |
 | `0x08` | `NGXMGR_STATUS_CONTENT_RESPONSE` | uint16 HTTP status, uint16 type len + content-type + NUL (NUL not counted in the length), then raw body | `<status>`, given `Content-Type`, `Cache-Control: no-store`, body streamed |
-| `0x09` | `NGXMGR_ERROR_UNKNOWN`     | (internal parse-error marker)             | `502` (invalid upstream header) |
+| `0x09` | `NGXMGR_SESSION_LOGOUT`    | raw URL (no length, no NUL)               | `302` with `Location: <url>`, `Set-Cookie` expiring the session cookie |
+| `0x0A` | `NGXMGR_ERROR_UNKNOWN`     | (internal parse-error marker)             | `502` (invalid upstream header) |
 
 Details:
 
@@ -299,6 +300,17 @@ Details:
   `Lax` or `Strict` cookie is not sent on a cross-site POST. Without
   `session_login_cookie`, no cookie is set and the action sends an empty
   `loginToken`, which tells the manager that the login is not bound.
+- **LOGOUT** is an `EXTERNAL_REDIRECT` sent once the manager has terminated
+  the session. If `session_cookie` is configured, the module also expires it
+  (same path and `session_cookie_flags` as when it was set):
+
+  ```
+  Set-Cookie: <session_cookie>=; Path=/<session_cookie_flags>; Max-Age=0
+  ```
+
+  Any local cache entry for the session is also removed. The SAML profile's
+  `logout` action (GET or POST) returns this, redirecting to its `logoutURL`
+  (default `/`).
 - **CONTENT** and **ERROR** bodies are the rest of the frame after their
   fixed fields. The body length is `payload length - 2 - type len` and
   `payload length - 2` respectively.

@@ -1,7 +1,7 @@
 /**
  * Containers for processing the various manager security profiles/config.
  * 
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -262,6 +262,7 @@ typedef struct {
     /* Optional elements depending on IdP and validation requirements */
     char *providerName;
     char *destination;
+    char *logoutURL;
     int forceAuthn;
     int isPassive;
     char *encodedCert;
@@ -340,6 +341,8 @@ static WXJSONBindDefn samlBindings[] = {
       offsetof(SAMLProfile, providerName), FALSE },
     { "destination", WXJSONBIND_STR,
       offsetof(SAMLProfile, destination), FALSE },
+    { "logoutURL", WXJSONBIND_STR,
+      offsetof(SAMLProfile, logoutURL), FALSE },
     { "forceAuthn", WXJSONBIND_BOOLEAN,
       offsetof(SAMLProfile, forceAuthn), FALSE },
     { "isPassive", WXJSONBIND_BOOLEAN,
@@ -775,6 +778,7 @@ static NGXMGR_Profile *SAMLInit(NGXMGR_Profile *orig, const char *profileName,
         retval->entityId = NULL;
         retval->providerName = NULL;
         retval->destination = NULL;
+        retval->logoutURL = NULL;
         retval->forceAuthn = FALSE;
         retval->isPassive = FALSE;
         retval->encodedCert = FALSE;
@@ -1701,6 +1705,17 @@ memfail:
                        "Internal Error: Manager memory allocation error");
 }
 
+/* Terminate the session (if still valid) and redirect, expiring the cookie */
+static void SAMLLogout(NGXMGR_Profile *prf, NGXModuleConnection *conn,
+                       char *sessionId) {
+    SAMLProfile *profile = (SAMLProfile *) prf;
+    char *logoutURL = (profile->logoutURL != NULL) ? profile->logoutURL : "/";
+
+    (void) NGXMGR_TerminateSession(sessionId, "session logout");
+    NGXMGR_IssueResponse(conn, NGXMGR_SESSION_LOGOUT, (uint8_t *) logoutURL,
+                         strlen(logoutURL));
+}
+
 static void SAMLProcessAction(NGXMGR_Profile *prof, NGXModuleConnection *conn,
                               char *sourceIpAddr, char *request, char *action,
                               char *sessionId, char *loginToken, char *data,
@@ -1708,6 +1723,10 @@ static void SAMLProcessAction(NGXMGR_Profile *prof, NGXModuleConnection *conn,
     if ((action != NULL) && (strcmp(action, "login") == 0) &&
             (strncmp(request, "PST", 3) == 0)) {
         SAMLLogin(prof, conn, sourceIpAddr, loginToken, data, dataLen);
+    } else if ((action != NULL) && (strcmp(action, "logout") == 0) &&
+                   ((strncmp(request, "GET", 3) == 0) ||
+                    (strncmp(request, "PST", 3) == 0))) {
+        SAMLLogout(prof, conn, sessionId);
     } else {
         /* Log without query paramaters (tokens) */
         WXLog_Error("Unrecognized action/request: %s - %.*s",

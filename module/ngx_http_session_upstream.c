@@ -118,7 +118,8 @@ static ngx_int_t ngx_http_session_reinit_request(ngx_http_request_t *req) {
 static char *ngx_https_session_rcstr[] = {
     "response_pending", "session_invalid", "session_continue",
     "session_establish", "external_redirect", "login_redirect",
-    "content_response", "error_response", "status_content", "unknown"
+    "content_response", "error_response", "status_content",
+    "session_logout", "unknown"
 };
 #endif
 
@@ -154,6 +155,33 @@ static ngx_int_t ngx_http_session_req_cookie(ngx_http_request_t *req,
         ptr = ngx_cpymem(ptr, NGX_HTTP_SESSION_REQ_COOKIE_CLEAR,
                          sizeof(NGX_HTTP_SESSION_REQ_COOKIE_CLEAR) - 1);
     }
+
+    return NGX_OK;
+}
+
+/* Expire the session cookie (logout), same attributes as when established */
+static ngx_int_t ngx_http_session_clear_cookie(
+                                       ngx_http_request_t *req,
+                                       ngx_http_session_loc_conf_t *slcf) {
+    ngx_table_elt_t *hdr;
+    u_char *ptr;
+
+    hdr = ngx_list_push(&(req->headers_out.headers));
+    if (hdr == NULL) return NGX_ERROR;
+    hdr->hash = 1;
+    ngx_str_set(&(hdr->key), "Set-Cookie");
+    hdr->value.len = slcf->cookie_name.len + 9 + slcf->cookie_flags.len +
+                         sizeof(NGX_HTTP_SESSION_REQ_COOKIE_CLEAR) - 1;
+    hdr->value.data = ngx_pnalloc(req->pool, hdr->value.len);
+    if (hdr->value.data == NULL) return NGX_ERROR;
+    ptr = ngx_cpymem(hdr->value.data, slcf->cookie_name.data,
+                     slcf->cookie_name.len);
+    ptr = ngx_cpymem(ptr, "=; Path=/", 9);
+    if (slcf->cookie_flags.len != 0) {
+        ptr = ngx_cpymem(ptr, slcf->cookie_flags.data, slcf->cookie_flags.len);
+    }
+    ptr = ngx_cpymem(ptr, NGX_HTTP_SESSION_REQ_COOKIE_CLEAR,
+                     sizeof(NGX_HTTP_SESSION_REQ_COOKIE_CLEAR) - 1);
 
     return NGX_OK;
 }
@@ -485,9 +513,22 @@ static ngx_int_t ngx_http_session_process_header(ngx_http_request_t *req) {
     }
 
     if ((code == NGXMGR_EXTERNAL_REDIRECT) ||
-            (code == NGXMGR_LOGIN_REDIRECT)) {
+            (code == NGXMGR_LOGIN_REDIRECT) ||
+            (code == NGXMGR_SESSION_LOGOUT)) {
         /* Full response is required for redirect URL */
         if (buff_len < resp_len + 4) return NGX_AGAIN;
+
+        /* Logout expires the session cookie and any (racing) cached entry */
+        if (code == NGXMGR_SESSION_LOGOUT) {
+            if ((ctx->slcf->cookie_name.len != 0) &&
+                    (ngx_http_session_clear_cookie(req,
+                                                   ctx->slcf) != NGX_OK)) {
+                return NGX_ERROR;
+            }
+            if (ctx->session_id.len != 0) {
+                ngx_http_session_cache_purge(req, &(ctx->session_id));
+            }
+        }
 
         /* Login redirect leads with the pending login token for the cookie */
         offset = 0;

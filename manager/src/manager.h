@@ -1,7 +1,7 @@
 /**
  * Shared definitions for the session manager elements.
  *
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -174,8 +174,9 @@ char *NGXMGR_DeriveLoginToken(const uint8_t *key, int keyLen,
                               const char *data, int idlen);
 int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
                            int profileIPLocked, WXBuffer *attrs);
+int NGXMGR_TerminateSession(char *sessionId, const char *reason);
 
-/* Periodic (housekeeping) discard of expired or idle sessions, on fiber */
+/* Periodic (housekeeping) discard of expired/idle/deactivated sessions */
 void NGXMGR_ExpireSessions();
 
 /* Callback definition for asynchronous session completion */

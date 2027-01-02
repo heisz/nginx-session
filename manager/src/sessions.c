@@ -1,7 +1,7 @@
 /**
  * What it's all about, managing session instances!
  * 
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -497,6 +497,71 @@ int NGXMGR_ValidateSession(char *sessionId, char *sourceIpAddr,
     return sessionIsValid;
 }
 
+/* Terminate the session for the reason, returns TRUE if actually found */
+int NGXMGR_TerminateSession(char *sessionId, const char *reason) {
+    NGXMGRSession *session;
+
+    if ((sessionId == NULL) || (*sessionId == '\0')) return FALSE;
+
+    /* Check/remove under lock, cleanup on your own time */
+    (void) WXThread_MutexLock(&sessionsLock);
+    session = WXHash_GetEntry(&sessions, sessionId, WXHash_StrHashFn,
+                              WXHash_StrEqualsFn);
+    if (session != NULL) {
+        (void) WXHash_RemoveEntry(&sessions, sessionId, NULL, NULL,
+                                  WXHash_StrHashFn, WXHash_StrEqualsFn);
+    }
+    (void) WXThread_MutexUnlock(&sessionsLock);
+    if (session == NULL) return FALSE;
+
+    NGXMGR_SessionLog("[%.8s...:%s] %s", session->sessionId,
+                      session->sourceIpAddr, reason);
+    if (GlobalData.dbConnPool == NULL) {
+        _destroySession(session);
+    } else if (GMPS_Start(flushSessionRecord, session) == NULL) {
+        WXLog_Error("Failed to issue fiber for session flush");
+        _destroySession(session);
+    }
+
+    return TRUE;
+}
+
+/* Terminate sessions of users deactivated in the database */
+static void releaseInactiveSessions() {
+    WXDBConnection *dbconn;
+    WXDBResultSet *rs;
+    const char *val;
+    int cnt = 0;
+
+    dbconn = NGXMGR_ObtainDBConnection();
+    if (dbconn == NULL) {
+        WXLog_Error("Failed to obtain connection to check inactive users");
+        return;
+    }
+
+    /* Query possibilities, destroy locally (shared tables) */
+    rs = WXDBConnection_ExecuteQuery(dbconn,
+                        "SELECT s.session_id "
+                        "FROM ngxsessionmgr.sessions s "
+                            "JOIN ngxsessionmgr.users u "
+                                "ON (u.user_id = s.user_id) "
+                        "WHERE NOT u.active");
+    if (rs == NULL) {
+        WXLog_Error("Unexpected error reading inactive user sessions: %s",
+                    WXDB_GetLastErrorMessage(dbconn));
+    } else {
+        while (WXDBResultSet_NextRow(rs)) {
+            val = WXDBResultSet_ColumnData(rs, 0);
+            if (NGXMGR_TerminateSession((char *) val,
+                                        "user deactivated")) cnt++;
+        }
+        WXDBResultSet_Close(rs);
+    }
+
+    NGXMGR_ReturnDBConnection(dbconn);
+    if (cnt != 0) WXLog_Info("Released %d deactivated user sessions", cnt);
+}
+
 /* Context and callback for collecting the expired session list */
 typedef struct {
     time_t currentTm;
@@ -521,7 +586,7 @@ static int expiryScanner(WXHashTable *table, void *key, void *object,
 
 /**
  * Fiber method to sweep the sessions table and clean up sessions that are
- * expired or have idle timeout.
+ * expired, have idle timeout or where users have been deactivated.
  */
 void NGXMGR_ExpireSessions() {
     NGXMGRSession *session, *next;
@@ -565,6 +630,9 @@ void NGXMGR_ExpireSessions() {
         session = next;
     }
     if (cnt != 0) WXLog_Info("Swept %d expired/idle sessions", cnt);
+
+    /* Deactivation of users is only known through the database */
+    if (GlobalData.dbConnPool != NULL) releaseInactiveSessions();
 }
 
 /* Scanning encoder for the session attributes */
