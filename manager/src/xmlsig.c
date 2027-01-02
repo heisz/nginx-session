@@ -1,7 +1,7 @@
 /**
  * Core elements for XML signature/reference (V1.1) verification.
  * 
- * Copyright (C) 2018-2026 J.M. Heisz.  All Rights Reserved.
+ * Copyright (C) 2018-2027 J.M. Heisz.  All Rights Reserved.
  * See the LICENSE file accompanying the distribution your rights to use
  * this software.
  */
@@ -24,6 +24,9 @@
 #define RSA_SHA256_ALG "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"
 #define RSA_SHA384_ALG "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384"
 #define RSA_SHA512_ALG "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512"
+
+/* Limit on the signatures validated in a document */
+#define MAX_SIGNATURES 16
 
 /* This could be in toolkit someday, but it's pretty platform specific */
 
@@ -94,6 +97,12 @@ static void validateReference(WXMLLinkedElement **signedRefs,
                                        WXHash_StrHashFn,
                                        WXHash_StrEqualsFn)) == NULL)) {
         WXLog_Warn("Invalid/unresolved URI for Reference, ignoring");
+        return;
+    }
+
+    /* Enveloped signature only, must reference the parent of the Signature */
+    if (target != refElmnt->parent->parent->parent) {
+        WXLog_Warn("Reference is not to the enveloping element, ignoring");
         return;
     }
 
@@ -231,10 +240,11 @@ errclean:
     if (mdctx != NULL) EVP_MD_CTX_destroy(mdctx);
 }
 
-/* Encapulated wrapper to loop on the above */
+/* Encapulated wrapper to validate the reference of the above */
 static void validateReferences(WXMLLinkedElement **signedRefs,
                                WXMLElement *sigElmnt, WXHashTable *idMap) {
-    WXMLElement *signedInfo, *refScan;
+    WXMLElement *signedInfo, *refScan, *refElmnt = NULL;
+    int cnt = 0;
 
     /* This was validated in signature, safe to assume */
     signedInfo = getFirstElement(sigElmnt);
@@ -242,16 +252,22 @@ static void validateReferences(WXMLLinkedElement **signedRefs,
     /* Hunt down the child references */
     refScan = getFirstElement(signedInfo);
     while (refScan != NULL) {
-        if (strcmp(refScan->name, "Reference") != 0) {
-            refScan = getNextElement(refScan);
-            continue;
+        if (strcmp(refScan->name, "Reference") == 0) {
+            refElmnt = refScan;
+            cnt++;
         }
-
-        /* All of the complexity is bundled to simplify cleanup */
-        validateReference(signedRefs, refScan, idMap);
-
         refScan = getNextElement(refScan);
     }
+
+    /* SAML 5.4.2 requires exactly one, to the signed element */
+    if (cnt != 1) {
+        WXLog_Warn("Signature has %d references, not exactly one, ignoring",
+                   cnt);
+        return;
+    }
+
+    /* All of the complexity is bundled to simplify cleanup */
+    validateReference(signedRefs, refElmnt, idMap);
 }
 
 /* Encapsulated method for verifying the signature of a <Signature> element */
@@ -400,26 +416,45 @@ errclean:
     return FALSE;
 }
 
-/* Scanner for recursively searching for signatures, process from there */
-static void signatureScan(WXMLElement *doc, WXMLElement *elmnt,
-                          WXMLLinkedElement **signedRefs, WXHashTable *idMap,
-                          EVP_PKEY *key) {
-    WXMLElement *child = elmnt->children;
+/* Process the enveloped signature of the element, TRUE if found */
+static int envelopedSignature(WXMLElement *elmnt,
+                              WXMLLinkedElement **signedRefs,
+                              WXHashTable *idMap, EVP_PKEY *key) {
+    WXMLElement *child = getFirstElement(elmnt);
 
-    /* Just scan the children, recursing or redirecting based on Signature... */
+    /* Per XSD, at most one (ds:)Signature child of a signed element */
     while (child != NULL) {
-        if (child->name != NULL) {
-            if (strcmp(child->name, "Signature") == 0) {
-                if (validateSignature(child, key)) {
-                    /* Woohoo!  Signature is valid, check for references */
-                    validateReferences(signedRefs, child, idMap);
-                }
-            } else {
-                signatureScan(doc, child, signedRefs, idMap, key);
+        if (strcmp(child->name, "Signature") == 0) {
+            if (validateSignature(child, key)) {
+                /* Woohoo!  Signature is valid, check for references */
+                validateReferences(signedRefs, child, idMap);
             }
+            return TRUE;
         }
-        child = child->next;
+        child = getNextElement(child);
     }
+
+    return FALSE;
+}
+
+/* Scan for valid signed references, returns FALSE if excessive */
+static int signatureScan(WXMLElement *doc, WXMLLinkedElement **signedRefs,
+                         WXHashTable *idMap, EVP_PKEY *key) {
+    WXMLElement *child;
+    int cnt = 0;
+
+    if (envelopedSignature(doc, signedRefs, idMap, key)) cnt++;
+
+    child = getFirstElement(doc);
+    while (child != NULL) {
+        if (strcmp(child->name, "Signature") != 0) {
+            if (envelopedSignature(child, signedRefs, idMap, key)) cnt++;
+            if (cnt > MAX_SIGNATURES) return FALSE;
+        }
+        child = getNextElement(child);
+    }
+
+    return TRUE;
 }
 
 /* Scanner for recursively building ID map of document, *without* duplicates */
@@ -476,8 +511,13 @@ WXMLLinkedElement *WXML_ValidateSignedReferences(WXMLElement *doc,
     }
     idScan(doc, &idMap);
 
-    /* Just hand off to the recursive Signature element scan */
-    signatureScan(doc, doc, &retval, &idMap, key);
+    /* Just hand off to the Signature element scan (fail if excessive) */
+    if (!signatureScan(doc, &retval, &idMap, key)) {
+        WXLog_Warn("More than %d signatures in document, rejecting",
+                   MAX_SIGNATURES);
+        WXML_FreeLinkedElements(retval);
+        retval = NULL;
+    }
 
     /* Tidy up */
     WXHash_Destroy(&idMap);
